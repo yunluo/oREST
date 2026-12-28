@@ -1,0 +1,51 @@
+[package]
+name = "orest"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "A PostgREST-compatible REST API server for Oracle Database, written in Rust"
+license = "Apache-2.0"
+repository = "https://example.invalid/orest"
+
+[dependencies]
+# HTTP stack
+axum = { version = "0.8", features = ["macros", "http2"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.7", features = ["trace", "cors"] }
+http = "1"
+hyper = { version = "1", features = ["http1", "server"] }
+bytes = "1"
+
+# Serialization / values
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+# Auth
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
+
+# CLI / config / logging
+clap = { version = "4", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+
+# Misc
+percent-encoding = "2"
+async-trait = "0.1"
+thiserror = "2"
+
+# Oracle driver: pure Rust, no Oracle Client libraries required. It is optional
+# while the driver integration is being implemented (see docs/design.md).
+oracledb = { version = "26.0.0-beta.7", optional = true }
+
+[features]
+default = []
+oracle = ["dep:oracledb"]
+
+[[bin]]
+name = "spike"
+path = "src/bin/spike.rs"
+required-features = ["oracle"]
+
+[dev-dependencies]
+insta = "1"

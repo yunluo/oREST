@@ -1,0 +1,46 @@
+# orest 配置文件示例（PostgREST 的 key = value 格式）
+# 用法: orest.exe config\orest.conf
+# 环境变量同名覆盖：PGRST_DB_URI / PGRST_JWT_SECRET / ...
+
+# 数据库连接（Oracle EZConnect 或 TNS 别名都可）
+# oracle://user:password@host:1521/service
+db-uri = "oracle://api:secret@dbhost:1521/orclpdb"
+
+# 对外暴露的 schema（Oracle 的 owner），第一个为默认 schema
+db-schemas = "API"
+
+# 未携带 JWT 时使用的角色（Oracle 角色名，需直接授予连接用户且为非默认角色）
+db-anon-role = "anon"
+
+# 连接池
+db-pool = 10
+db-pool-min = 1
+
+# 单次读取的最大行数（不设置表示不限制）
+# db-max-rows = 1000
+
+# 标识符大小写：preserve（按数据字典拼写输出）或 lower（输出小写，便于习惯小写的客户端）
+db-identifier-case = "preserve"
+
+# 每请求把 JWT claims 写入 SYS_CONTEXT('OREST', ...)，供 VPD 策略使用。
+# 打开前必须先执行 CREATE CONTEXT OREST USING <schema>.<procedure>，否则每次请求都会报 ORA-01031。
+# db-jwt-context = true
+
+# 每请求执行一次的 PL/SQL 过程，等价于 PostgREST 的 db-pre-request
+# db-pre-request = "api.pre_request"
+
+# JWT：HS256 密钥；留空则只能匿名访问（有 token 时返回 PGRST300）
+jwt-secret = "REPLACE_WITH_A_LONG_RANDOM_SECRET"
+# jwt-aud = "orest"
+# jwt-role-claim-key = ".role"
+
+# HTTP 服务
+server-host = "127.0.0.1"
+server-port = 3000
+# 为空表示允许所有来源（PostgREST 默认行为）
+# server-cors-allowed-origins = "https://app.example.com"
+
+# 根路径 OpenAPI：follow-privileges | ignore-privileges | disabled
+openapi-mode = "follow-privileges"
+
+log-level = "info"

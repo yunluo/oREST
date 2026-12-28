@@ -1,0 +1,410 @@
+//! Configuration.
+//!
+//! Environment variables and configuration file keys follow PostgREST
+//! (`PGRST_*` / the same names without the prefix in the config file) so that
+//! existing deployments can be migrated by changing only the connection
+//! string. Oracle specific knobs use the `OREST_*` prefix.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("invalid configuration: {0}")]
+    Invalid(String),
+    #[error("cannot read configuration file {path}: {source}")]
+    Io {
+        path: String,
+        source: std::io::Error,
+    },
+}
+
+/// How database identifiers are matched and rendered in JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IdentifierCase {
+    /// Use the identifier spelling stored in the data dictionary (default).
+    #[default]
+    Preserve,
+    /// Lowercase identifiers in JSON output, case-insensitive lookups.
+    Lower,
+}
+
+impl IdentifierCase {
+    fn parse(value: &str) -> Result<Self, ConfigError> {
+        match value {
+            "preserve" => Ok(Self::Preserve),
+            "lower" => Ok(Self::Lower),
+            other => Err(ConfigError::Invalid(format!(
+                "db-identifier-case must be 'preserve' or 'lower', got '{other}'"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenApiMode {
+    FollowPrivileges,
+    IgnorePrivileges,
+    Disabled,
+}
+
+#[derive(Debug, Clone)]
+pub struct DbConfig {
+    pub uri: String,
+    pub user: String,
+    pub password: String,
+    /// Oracle connect string, for example `dbhost:1521/orclpdb`.
+    pub connect_string: String,
+    pub pool_size: u32,
+    pub pool_min: u32,
+    /// Exposed schemas; the first one is the default (`Accept-Profile`).
+    pub schemas: Vec<String>,
+    pub extra_search_path: Vec<String>,
+    pub anon_role: Option<String>,
+    pub max_rows: Option<u64>,
+    pub pre_request: Option<String>,
+    pub statement_timeout_ms: Option<u64>,
+    pub identifier_case: IdentifierCase,
+    /// Publish the JWT claims to `SYS_CONTEXT('OREST', ...)` on every request.
+    /// Requires `CREATE CONTEXT OREST USING ...` in the database, so it is off
+    /// by default.
+    pub jwt_context: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub host: String,
+    pub port: u16,
+    pub cors_allowed_origins: Vec<String>,
+    pub openapi_mode: OpenApiMode,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AuthConfig {
+    pub jwt_secret: Option<String>,
+    pub jwt_aud: Option<String>,
+    /// Claim holding the database role, `role` by default.
+    pub role_claim_key: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    pub db: DbConfig,
+    pub server: ServerConfig,
+    pub auth: AuthConfig,
+    pub log_level: String,
+    pub verbose_errors: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            db: DbConfig {
+                uri: String::new(),
+                user: "orest".to_string(),
+                password: String::new(),
+                connect_string: "localhost:1521/orclpdb".to_string(),
+                pool_size: 10,
+                pool_min: 1,
+                schemas: Vec::new(),
+                extra_search_path: Vec::new(),
+                anon_role: None,
+                max_rows: None,
+                pre_request: None,
+                statement_timeout_ms: None,
+                identifier_case: IdentifierCase::Preserve,
+                jwt_context: false,
+            },
+            server: ServerConfig {
+                host: "127.0.0.1".to_string(),
+                port: 3000,
+                cors_allowed_origins: Vec::new(),
+                openapi_mode: OpenApiMode::FollowPrivileges,
+            },
+            auth: AuthConfig {
+                jwt_secret: None,
+                jwt_aud: None,
+                role_claim_key: "role".to_string(),
+            },
+            log_level: "info".to_string(),
+            verbose_errors: true,
+        }
+    }
+}
+
+impl AppConfig {
+    /// Loads the configuration from an optional PostgREST-style config file,
+    /// then applies the `PGRST_*` / `OREST_*` environment variables on top.
+    pub fn load(config_path: Option<&Path>) -> Result<Self, ConfigError> {
+        let mut values = HashMap::new();
+        if let Some(path) = config_path {
+            values.extend(read_config_file(path)?);
+        }
+        for (key, value) in std::env::vars() {
+            if let Some(name) = key.strip_prefix("PGRST_") {
+                values.insert(normalize_key(name), value);
+            } else if let Some(name) = key.strip_prefix("OREST_") {
+                values.insert(normalize_key(name), value);
+            }
+        }
+        Self::from_values(&values)
+    }
+
+    pub fn from_values(values: &HashMap<String, String>) -> Result<Self, ConfigError> {
+        let mut config = Self::default();
+
+        if let Some(uri) = values.get("db-uri") {
+            let parsed = DbUri::parse(uri)?;
+            config.db.user = parsed.user;
+            config.db.password = parsed.password;
+            config.db.connect_string = parsed.connect_string;
+            config.db.uri = uri.clone();
+        } else {
+            return Err(ConfigError::Invalid(
+                "db-uri is required (for example oracle://user:password@host:1521/service)".into(),
+            ));
+        }
+
+        if let Some(value) = values.get("db-schemas") {
+            config.db.schemas = split_list(value);
+        }
+        if config.db.schemas.is_empty() {
+            config.db.schemas = vec![config.db.user.to_uppercase()];
+        }
+
+        if let Some(value) = values.get("db-extra-search-path") {
+            config.db.extra_search_path = split_list(value);
+        }
+        if let Some(value) = values.get("db-anon-role") {
+            config.db.anon_role = Some(value.clone());
+        }
+        if let Some(value) = values.get("db-pool") {
+            config.db.pool_size = parse_number("db-pool", value)?;
+        }
+        if let Some(value) = values.get("db-pool-min") {
+            config.db.pool_min = parse_number("db-pool-min", value)?;
+        }
+        if let Some(value) = values.get("db-max-rows") {
+            config.db.max_rows = Some(parse_number("db-max-rows", value)?);
+        }
+        if let Some(value) = values.get("db-pre-request") {
+            config.db.pre_request = Some(value.clone());
+        }
+        if let Some(value) = values.get("db-statement-timeout") {
+            config.db.statement_timeout_ms = Some(parse_number("db-statement-timeout", value)?);
+        }
+        if let Some(value) = values.get("db-identifier-case") {
+            config.db.identifier_case = IdentifierCase::parse(value)?;
+        }
+        if let Some(value) = values.get("db-jwt-context") {
+            config.db.jwt_context = value != "false";
+        }
+        if let Some(value) = values.get("jwt-secret") {
+            config.auth.jwt_secret = Some(value.clone());
+        }
+        if let Some(value) = values.get("jwt-aud") {
+            config.auth.jwt_aud = Some(value.clone());
+        }
+        if let Some(value) = values.get("jwt-role-claim-key") {
+            config.auth.role_claim_key = value.trim_matches('"').trim_matches('.').to_string();
+        }
+        if let Some(value) = values.get("server-host") {
+            config.server.host = value.clone();
+        }
+        if let Some(value) = values.get("server-port") {
+            config.server.port = parse_number("server-port", value)?;
+        }
+        if let Some(value) = values.get("server-cors-allowed-origins") {
+            config.server.cors_allowed_origins = split_list(value);
+        }
+        if let Some(value) = values.get("openapi-mode") {
+            config.server.openapi_mode = match value.as_str() {
+                "follow-privileges" => OpenApiMode::FollowPrivileges,
+                "ignore-privileges" => OpenApiMode::IgnorePrivileges,
+                "disabled" => OpenApiMode::Disabled,
+                other => {
+                    return Err(ConfigError::Invalid(format!(
+                        "openapi-mode must be follow-privileges, ignore-privileges or disabled, got '{other}'"
+                    )));
+                }
+            };
+        }
+        if let Some(value) = values.get("log-level") {
+            config.log_level = value.clone();
+        }
+        if let Some(value) = values.get("db-verbose-errors") {
+            config.verbose_errors = value != "false";
+        }
+
+        if config.db.pool_min > config.db.pool_size {
+            return Err(ConfigError::Invalid(
+                "db-pool-min cannot be greater than db-pool".into(),
+            ));
+        }
+        Ok(config)
+    }
+}
+
+/// Parsed `oracle://user:password@host:port/service` connection URI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbUri {
+    pub user: String,
+    pub password: String,
+    pub connect_string: String,
+}
+
+impl DbUri {
+    pub fn parse(uri: &str) -> Result<Self, ConfigError> {
+        let rest = uri
+            .strip_prefix("oracle://")
+            .or_else(|| uri.strip_prefix("oracle:"))
+            .unwrap_or(uri);
+        let (userinfo, connect_string) = match rest.rsplit_once('@') {
+            Some((userinfo, rest)) => (userinfo, rest),
+            None => {
+                return Err(ConfigError::Invalid(format!(
+                    "db-uri must look like oracle://user:password@host:port/service, got '{uri}'"
+                )));
+            }
+        };
+        let (user, password) = match userinfo.split_once(':') {
+            Some((user, password)) => (user, password),
+            None => (userinfo, ""),
+        };
+        let user = percent_decode(user);
+        if user.is_empty() {
+            return Err(ConfigError::Invalid(
+                "db-uri is missing the database user".into(),
+            ));
+        }
+        Ok(Self {
+            user,
+            password: percent_decode(password),
+            connect_string: connect_string.trim_end_matches('/').to_string(),
+        })
+    }
+}
+
+fn percent_decode(value: &str) -> String {
+    percent_encoding::percent_decode_str(value)
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
+fn normalize_key(name: &str) -> String {
+    name.to_ascii_lowercase().replace('_', "-")
+}
+
+fn split_list(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(|part| part.trim().to_string())
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+fn parse_number<T: std::str::FromStr>(key: &str, value: &str) -> Result<T, ConfigError> {
+    value
+        .trim()
+        .parse()
+        .map_err(|_| ConfigError::Invalid(format!("{key} must be a number, got '{value}'")))
+}
+
+fn read_config_file(path: &Path) -> Result<HashMap<String, String>, ConfigError> {
+    let content = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    let mut values = HashMap::new();
+    // Windows editors happily write a UTF-8 BOM, which would otherwise become
+    // part of the first key.
+    for line in content.trim_start_matches('\u{feff}').lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            values.insert(normalize_key(key.trim()), unquote(value.trim()));
+        }
+    }
+    Ok(values)
+}
+
+/// Strips one layer of matching quotes, which is how the example configuration
+/// and the PostgREST documentation spell values (`key = "value"`).
+fn unquote(value: &str) -> String {
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2
+        && (bytes[0] == b'"' || bytes[0] == b'\'')
+        && bytes[bytes.len() - 1] == bytes[0]
+    {
+        return value[1..value.len() - 1].to_string();
+    }
+    value.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_oracle_uri() {
+        let parsed = DbUri::parse("oracle://api:secret@dbhost:1521/orclpdb").unwrap();
+        assert_eq!(parsed.user, "api");
+        assert_eq!(parsed.password, "secret");
+        assert_eq!(parsed.connect_string, "dbhost:1521/orclpdb");
+    }
+
+    #[test]
+    fn parses_percent_encoded_password() {
+        let parsed = DbUri::parse("oracle://api:p%40ss%2Fword@dbhost:1521/orclpdb").unwrap();
+        assert_eq!(parsed.password, "p@ss/word");
+    }
+
+    #[test]
+    fn rejects_uri_without_host() {
+        assert!(DbUri::parse("oracle://api:secret").is_err());
+    }
+
+    #[test]
+    fn defaults_schema_to_user() {
+        let mut values = HashMap::new();
+        values.insert(
+            "db-uri".to_string(),
+            "oracle://api:secret@dbhost:1521/orclpdb".to_string(),
+        );
+        let config = AppConfig::from_values(&values).unwrap();
+        assert_eq!(config.db.schemas, vec!["API".to_string()]);
+        assert_eq!(config.server.port, 3000);
+    }
+
+    #[test]
+    fn env_style_key_normalization() {
+        assert_eq!(
+            normalize_key("DB_EXTRA_SEARCH_PATH"),
+            "db-extra-search-path"
+        );
+    }
+
+    #[test]
+    fn list_parsing_ignores_blank_entries() {
+        assert_eq!(split_list("api, , other "), vec!["api", "other"]);
+    }
+
+    #[test]
+    fn config_files_may_start_with_a_bom() {
+        let path = std::env::temp_dir().join("orest-bom-test.conf");
+        std::fs::write(
+            &path,
+            "\u{feff}db-uri = \"oracle://api:secret@dbhost:1521/orclpdb\"\nserver-port = \"3100\"\nserver-host = \"127.0.0.1\"\n",
+        )
+        .unwrap();
+        let config = AppConfig::load(Some(&path)).unwrap();
+        assert_eq!(config.db.user, "api");
+        assert_eq!(config.server.port, 3100);
+        assert_eq!(config.server.host, "127.0.0.1");
+        let _ = std::fs::remove_file(path);
+    }
+}
