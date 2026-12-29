@@ -1,0 +1,94 @@
+name: release
+
+# push 到 main：只构建 + 上传 artifact；
+# push v* tag：构建 + 创建 GitHub Release 并附上 zip；
+# 也可以在 Actions 页面手动触发（workflow_dispatch）。
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: windows-x64 (oracle)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      # release 产物必须带 Oracle 支持，因此这里固定启用 oracle feature。
+      - name: Build release with oracle feature
+        run: cargo build --release --locked --features oracle
+
+      - name: Verify and package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $exe = 'target\release\orest.exe'
+          if (-not (Test-Path $exe)) { throw "$exe not found" }
+
+          # spike 在 Cargo.toml 里是 required-features = ["oracle"]，它被构建出来
+          # 就说明 oracle feature 确实开着，避免打出不带数据库驱动的包。
+          if (-not (Test-Path 'target\release\spike.exe')) {
+            throw 'spike.exe missing: the oracle feature was not enabled'
+          }
+
+          $version = (& .\target\release\orest.exe --version).Trim() -replace '^orest\s+', ''
+          Write-Output "orest version: $version"
+
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $label = $env:GITHUB_REF_NAME
+          } else {
+            $label = "v$version+$($env:GITHUB_SHA.Substring(0, 7))"
+          }
+
+          $name = "orest-$label-x86_64-pc-windows-msvc"
+          $stage = Join-Path 'dist' $name
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage 'config') | Out-Null
+          Copy-Item $exe $stage
+          Copy-Item 'config\orest.conf.example' (Join-Path $stage 'config')
+          Copy-Item 'README.md' $stage
+
+          Compress-Archive -Path $stage -DestinationPath "dist\$name.zip" -Force
+          Get-ChildItem -Recurse $stage | Select-Object FullName
+          "zip: dist\$name.zip" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: orest-windows-x64
+          path: dist/*.zip
+          if-no-files-found: error
+
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          body: |
+            Windows x64 发布包，已启用 `oracle` feature（纯 Rust 驱动，无需 Oracle Instant Client）。
+
+            包内包含 `orest.exe`、`config\orest.conf.example`、`README.md`（运行说明）。
+            解压后复制 `config\orest.conf.example` 为 `config\orest.conf` 并填入数据库连接串，
+            再执行 `.\orest.exe config\orest.conf`。
+          files: dist/*.zip
+          fail_on_unmatched_files: true
+          generate_release_notes: true
