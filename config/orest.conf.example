@@ -12,9 +12,19 @@ db-schemas = "API"
 # 未携带 JWT 时使用的角色（Oracle 角色名，需直接授予连接用户且为非默认角色）
 db-anon-role = "anon"
 
-# 连接池
+# 连接池（与 PostgREST 的 db-pool* 对齐）
+# 池内最大连接数
 db-pool = 10
+# 启动时保持的最小连接数（本项目扩展，PostgREST 无此项）
 db-pool-min = 1
+# 等待空闲连接的秒数，超时返回 PGRST003；0 表示一直等
+# db-pool-acquisition-timeout = 10
+# 旧名（PostgREST 已改名，两者都接受，新名优先）
+# db-pool-timeout = 10
+# 连接在池中的最长寿命（秒），到时整代连接被替换；0 表示不回收
+# db-pool-max-lifetime = 1800
+# 池空闲多久（秒）后替换整代连接；0 表示不回收
+# db-pool-max-idletime = 30
 
 # 单次读取的最大行数（不设置表示不限制）
 # db-max-rows = 1000

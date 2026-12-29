@@ -18,13 +18,13 @@
 //! * `Connection::set_call_timeout` implements `statement_timeout`.
 
 use std::io::Read as _;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use oracledb::{Connection, Pool, PoolConfig, ToDbValue};
-use tokio::sync::RwLock;
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
 
 use crate::config::{AppConfig, DbConfig, IdentifierCase};
 use crate::db::session;
@@ -37,41 +37,156 @@ use crate::sql::{BindValue, SqlQuery};
 /// How long the background task waits before retrying the schema cache load.
 const SCHEMA_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
-pub struct OracleDatabase {
+/// How often an idle pooled connection is pinged before being reused.
+const PING_INTERVAL: Duration = Duration::from_secs(60);
+
+/// After a failed pool rebuild, wait at least this long before trying again:
+/// with the database unreachable every request would otherwise pay a connect
+/// timeout while holding the rebuild lock.
+const REBUILD_BACKOFF: Duration = Duration::from_secs(1);
+
+/// `db-pool-max-lifetime` / `db-pool-max-idletime` as durations; `None` means
+/// the corresponding recycling is disabled (PostgREST uses `0` for that).
+#[derive(Debug, Clone, Copy, Default)]
+struct PoolLimits {
+    max_lifetime: Option<Duration>,
+    max_idletime: Option<Duration>,
+}
+
+impl PoolLimits {
+    fn from_config(config: &DbConfig) -> Self {
+        Self {
+            max_lifetime: seconds(config.pool_max_lifetime),
+            max_idletime: seconds(config.pool_max_idletime),
+        }
+    }
+}
+
+/// `0` disables a limit, which is what PostgREST's pool settings document.
+fn seconds(value: u64) -> Option<Duration> {
+    (value > 0).then(|| Duration::from_secs(value))
+}
+
+/// One generation of the connection pool.
+///
+/// A generation is replaced as a whole when it runs out of usable slots or
+/// reaches its lifetime, which is how the process recovers without a restart
+/// (see [`OracleDatabase::rebuild_pool`]).
+struct PoolGeneration {
     pool: Arc<Pool>,
+    /// One permit per pool slot. A discarded session keeps its permit for good,
+    /// so the semaphore models the slots the pool can no longer serve and a
+    /// rebuild starts with the full capacity again.
+    slots: Arc<Semaphore>,
+    /// Sessions that must never serve another request. They are held here until
+    /// the whole generation is replaced: dropping them hands them back to the
+    /// old pool, which is closed at that point, so their physical connections
+    /// do not pile up.
+    discarded: Arc<Mutex<Vec<Discarded>>>,
+    created: Instant,
+}
+
+/// A session that could not be reset, kept out of the pool for good.
+struct Discarded {
+    connection: Connection,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl PoolGeneration {
+    fn new(pool: Pool, capacity: usize) -> Self {
+        Self {
+            pool: Arc::new(pool),
+            slots: Arc::new(Semaphore::new(capacity)),
+            discarded: Arc::new(Mutex::new(Vec::new())),
+            created: Instant::now(),
+        }
+    }
+
+    fn discarded_count(&self) -> usize {
+        self.discarded.lock().map(|list| list.len()).unwrap_or(0)
+    }
+}
+
+impl Drop for PoolGeneration {
+    fn drop(&mut self) {
+        // Take the discarded sessions out first: the pool is closed right after,
+        // so handing them back is what closes their physical connections.
+        if let Ok(mut discarded) = self.discarded.lock() {
+            discarded.clear();
+        }
+    }
+}
+
+/// Whether the pool has to be replaced: either every slot is held by a
+/// discarded session, or the pool is older/idler than the configured limits.
+fn pool_is_stale(
+    discarded: usize,
+    capacity: usize,
+    age: Duration,
+    idle: Duration,
+    limits: PoolLimits,
+) -> bool {
+    discarded >= capacity
+        || limits.max_lifetime.is_some_and(|limit| age >= limit)
+        || limits.max_idletime.is_some_and(|limit| idle >= limit)
+}
+
+/// Pool parameters, shared by the initial pool and by every rebuild.
+fn pool_config(config: &DbConfig) -> Result<PoolConfig, ApiError> {
+    Ok(PoolConfig::default()
+        .set_credentials(&config.user, &config.password)
+        .set_connect_string(&config.connect_string)
+        .map_err(|error| {
+            ApiError::schema_cache_unavailable()
+                .with_details(format!("invalid connect string: {error}"))
+        })?
+        .set_min_connections(config.pool_min as usize)
+        .set_max_connections(config.pool_size as usize)
+        .set_ping_interval(Some(PING_INTERVAL)))
+}
+
+pub struct OracleDatabase {
+    /// The pool generation in use. Replacing it closes the previous pool, which
+    /// is how leaked slots and stale connections are recovered from.
+    generation: Arc<RwLock<PoolGeneration>>,
+    /// Pool parameters kept for rebuilding.
+    pool_config: PoolConfig,
     default_schema: String,
     statement_timeout_ms: Option<u64>,
     /// Whether `DBMS_SESSION.SET_CONTEXT` is used, which decides if the session
     /// reset has to clear the `OREST` namespace as well.
     jwt_context: bool,
-    /// Connections that were discarded instead of being returned to the pool
-    /// (see [`OracleSession::discard`]). Each one permanently occupies a pool
-    /// slot, so once they reach `max_connections` no session can be acquired
-    /// any more and requests fail fast instead of blocking for ever.
-    discarded: Arc<AtomicUsize>,
+    /// Upper bound for waiting on a free slot (`db-pool-acquisition-timeout`).
+    pool_timeout: Option<Duration>,
+    pool_limits: PoolLimits,
     max_connections: usize,
+    /// Milliseconds since `started` at the last request, for the idle limit.
+    last_used: AtomicU64,
+    /// When the last pool rebuild failed, for [`REBUILD_BACKOFF`].
+    last_rebuild_failure: Mutex<Option<Instant>>,
+    /// Pool generations created so far, for logs and tests.
+    rebuilds: AtomicUsize,
+    started: Instant,
 }
 
 impl OracleDatabase {
     pub fn connect(config: &DbConfig) -> Result<Self, ApiError> {
-        let pool_config = PoolConfig::default()
-            .set_credentials(&config.user, &config.password)
-            .set_connect_string(&config.connect_string)
-            .map_err(|error| {
-                ApiError::schema_cache_unavailable()
-                    .with_details(format!("invalid connect string: {error}"))
-            })?
-            .set_min_connections(config.pool_min as usize)
-            .set_max_connections(config.pool_size as usize)
-            .set_ping_interval(Some(Duration::from_secs(60)));
-        let pool = oracledb::create_pool(pool_config).map_err(driver_error)?;
+        let pool_config = pool_config(config)?;
+        let pool = oracledb::create_pool(pool_config.clone()).map_err(driver_error)?;
+        let max_connections = config.pool_size as usize;
         Ok(Self {
-            pool: Arc::new(pool),
+            generation: Arc::new(RwLock::new(PoolGeneration::new(pool, max_connections))),
+            pool_config,
             default_schema: config.schemas.first().cloned().unwrap_or_default(),
             statement_timeout_ms: config.statement_timeout_ms,
             jwt_context: config.jwt_context,
-            discarded: Arc::new(AtomicUsize::new(0)),
-            max_connections: config.pool_size as usize,
+            pool_timeout: seconds(config.pool_acquisition_timeout),
+            pool_limits: PoolLimits::from_config(config),
+            max_connections,
+            last_used: AtomicU64::new(0),
+            last_rebuild_failure: Mutex::new(None),
+            rebuilds: AtomicUsize::new(1),
+            started: Instant::now(),
         })
     }
 
@@ -82,30 +197,34 @@ impl OracleDatabase {
     /// reset. Anything else - a failed reset, a failed rollback, a panic inside
     /// `work` - means the role, `CURRENT_SCHEMA` or the `OREST` context of this
     /// request may still be on the session, so the connection is discarded
-    /// instead of being handed to the next request.
+    /// instead of being handed to the next request. A pool that ran out of
+    /// usable slots this way is replaced, so PGRST003 never becomes permanent.
     pub async fn with_session<T, F>(&self, work: F) -> Result<T, ApiError>
     where
         T: Send + 'static,
         F: FnOnce(&mut OracleSession) -> Result<T, ApiError> + Send + 'static,
     {
-        let pool = self.pool.clone();
+        self.recycle_if_needed().await?;
+        self.last_used.store(self.now_millis(), Ordering::Relaxed);
+
+        // The read guard is held across `acquire`, so a rebuild cannot replace
+        // the pool between handing out one of its connections and closing it.
+        let generation = self.generation.clone().read_owned().await;
+        let permit = self.acquire_permit(&generation.slots).await?;
+        let pool = generation.pool.clone();
+        let discarded = generation.discarded.clone();
         let default_schema = self.default_schema.clone();
         let statement_timeout_ms = self.statement_timeout_ms;
         let jwt_context = self.jwt_context;
-        let discarded = self.discarded.clone();
-        let max_connections = self.max_connections;
         let task = tokio::task::spawn_blocking(move || {
-            // A discarded connection keeps its pool slot busy for good and
-            // `Pool::acquire` waits without a timeout once the pool is
-            // exhausted, so fail fast instead of hanging the request.
-            if discarded.load(Ordering::Relaxed) >= max_connections {
-                return Err(ApiError::connection_pool_exhausted(max_connections));
-            }
             let connection = pool.acquire().map_err(|error| {
                 // No connection from the pool: the database is unreachable or
                 // the pool is closed. Both are retryable 503s (PGRST003).
                 ApiError::connection_pool_timeout().with_details(error.to_string())
             })?;
+            // The connection is ours now and this request never touches the
+            // pool again, so a rebuild no longer has to wait for it.
+            drop(generation);
             let mut session = OracleSession::new(connection, default_schema, jwt_context);
             let guarded = run_guarded(&mut session, |session| {
                 if let Some(millis) = statement_timeout_ms {
@@ -117,15 +236,149 @@ impl OracleDatabase {
                 session.set_nls_formats()?;
                 work(session)
             });
-            if !guarded.reusable {
-                session.discard();
-                discarded.fetch_add(1, Ordering::Relaxed);
+            if guarded.reusable {
+                drop(permit);
+            } else {
+                discard_session(session.take_connection(), permit, &discarded);
             }
             guarded.result
         });
         task.await.map_err(|error| {
             ApiError::from_db(None, format!("the database worker failed: {error}"), None)
         })?
+    }
+
+    /// Milliseconds since the database was opened.
+    fn now_millis(&self) -> u64 {
+        self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+    }
+
+    /// How long the pool has been unused.
+    fn idle_for(&self) -> Duration {
+        let now = self.now_millis();
+        Duration::from_millis(now.saturating_sub(self.last_used.load(Ordering::Relaxed)))
+    }
+
+    /// Takes one pool slot, waiting at most `db-pool-acquisition-timeout`.
+    async fn acquire_permit(
+        &self,
+        slots: &Arc<Semaphore>,
+    ) -> Result<OwnedSemaphorePermit, ApiError> {
+        let acquire = slots.clone().acquire_owned();
+        let permit = match self.pool_timeout {
+            Some(limit) => match tokio::time::timeout(limit, acquire).await {
+                Ok(permit) => permit,
+                Err(_) => {
+                    return Err(ApiError::connection_pool_timeout().with_details(format!(
+                        "no connection became available within {} seconds",
+                        limit.as_secs()
+                    )));
+                }
+            },
+            None => acquire.await,
+        };
+        permit.map_err(|_| ApiError::from_db(None, "the connection pool slots were closed", None))
+    }
+
+    /// Replaces the pool when it has no usable slot left or reached its
+    /// lifetime/idle limit.
+    async fn recycle_if_needed(&self) -> Result<(), ApiError> {
+        let stale = {
+            let generation = self.generation.read().await;
+            pool_is_stale(
+                generation.discarded_count(),
+                self.max_connections,
+                generation.created.elapsed(),
+                self.idle_for(),
+                self.pool_limits,
+            )
+        };
+        if stale {
+            self.rebuild_pool().await
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Swaps in a freshly created pool and releases the previous generation.
+    ///
+    /// Requests that already hold a connection of the old generation are not
+    /// affected: they never acquire from the pool again.
+    async fn rebuild_pool(&self) -> Result<(), ApiError> {
+        let mut generation = self.generation.clone().write_owned().await;
+        // Another request may have rebuilt the pool while this one waited for
+        // the lock, so decide again instead of replacing a fresh pool.
+        if !pool_is_stale(
+            generation.discarded_count(),
+            self.max_connections,
+            generation.created.elapsed(),
+            self.idle_for(),
+            self.pool_limits,
+        ) {
+            return Ok(());
+        }
+        if self.rebuild_backoff_active() {
+            return Err(ApiError::connection_pool_timeout()
+                .with_details("the connection pool is being rebuilt"));
+        }
+        let config = self.pool_config.clone();
+        let pool = tokio::task::spawn_blocking(move || oracledb::create_pool(config))
+            .await
+            .map_err(|error| {
+                ApiError::from_db(None, format!("the pool worker failed: {error}"), None)
+            })?
+            .map_err(|error| {
+                self.record_rebuild_failure();
+                driver_error(error)
+            })?;
+        let rebuilds = self.rebuilds.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::warn!(
+            discarded = generation.discarded_count(),
+            generation = rebuilds,
+            "replacing the connection pool"
+        );
+        *generation = PoolGeneration::new(pool, self.max_connections);
+        self.last_used.store(self.now_millis(), Ordering::Relaxed);
+        if let Ok(mut failed_at) = self.last_rebuild_failure.lock() {
+            *failed_at = None;
+        }
+        Ok(())
+    }
+
+    /// Whether the last rebuild attempt failed too recently to retry.
+    fn rebuild_backoff_active(&self) -> bool {
+        self.last_rebuild_failure
+            .lock()
+            .ok()
+            .and_then(|failed_at| *failed_at)
+            .is_some_and(|failed_at| failed_at.elapsed() < REBUILD_BACKOFF)
+    }
+
+    fn record_rebuild_failure(&self) {
+        if let Ok(mut failed_at) = self.last_rebuild_failure.lock() {
+            *failed_at = Some(Instant::now());
+        }
+    }
+}
+
+/// Keeps a session that could not be reset out of the pool until its whole
+/// generation is replaced.
+fn discard_session(
+    connection: Connection,
+    permit: OwnedSemaphorePermit,
+    discarded: &Mutex<Vec<Discarded>>,
+) {
+    match discarded.lock() {
+        Ok(mut list) => list.push(Discarded {
+            connection,
+            _permit: permit,
+        }),
+        Err(_) => {
+            // A poisoned lock can only come from a panic in another worker;
+            // leaking is still better than putting the session back.
+            std::mem::forget(connection);
+            std::mem::forget(permit);
+        }
     }
 }
 
@@ -298,19 +551,18 @@ impl OracleSession {
         Ok(())
     }
 
-    /// Takes the connection out of circulation instead of returning it to the
-    /// pool.
+    /// Hands the connection to the pool generation's graveyard instead of
+    /// returning it to the pool.
     ///
     /// `oracledb` 26.0.0-beta.7 has no "destroy this pooled connection" API:
     /// `Connection::close()` and the `Drop` implementation both hand the
     /// connection back to the pool, which only drops it when the *transport* is
     /// known to be broken. A healthy session that still carries the role or the
-    /// context of the request that just failed would be reused, so the
-    /// connection object is leaked on purpose: its pool slot stays busy for
-    /// good, which is the fail-close behaviour (one connection less, never the
-    /// previous user's privileges).
-    fn discard(self) {
-        std::mem::forget(self.connection);
+    /// context of the request that just failed would be reused, so the caller
+    /// keeps it aside until the whole pool generation is replaced (see
+    /// [`OracleDatabase::rebuild_pool`]).
+    fn take_connection(self) -> Connection {
+        self.connection
     }
 }
 
@@ -661,6 +913,80 @@ mod tests {
         });
         assert!(!guarded.reusable);
         assert_eq!(guarded.result.unwrap_err().code, "PGRST102");
+    }
+
+    #[test]
+    fn the_pool_config_follows_the_settings() {
+        let mut config = AppConfig::default();
+        config.db.pool_size = 7;
+        config.db.pool_min = 2;
+        let pool = pool_config(&config.db).unwrap();
+        assert_eq!(pool.max_connections(), 7);
+        assert_eq!(pool.min_connections(), 2);
+        assert_eq!(pool.ping_interval(), Some(PING_INTERVAL));
+    }
+
+    #[test]
+    fn a_pool_is_replaced_when_every_slot_is_discarded() {
+        let no_limits = PoolLimits::default();
+        // 槽位全被"不能复位的会话"占住时必须换池，否则 PGRST003 就是终点了。
+        assert!(pool_is_stale(
+            10,
+            10,
+            Duration::ZERO,
+            Duration::ZERO,
+            no_limits
+        ));
+        assert!(!pool_is_stale(
+            9,
+            10,
+            Duration::ZERO,
+            Duration::ZERO,
+            no_limits
+        ));
+    }
+
+    #[test]
+    fn a_pool_is_replaced_at_its_lifetime_and_idle_limits() {
+        let limits = PoolLimits {
+            max_lifetime: seconds(1800),
+            max_idletime: seconds(30),
+        };
+        assert!(!pool_is_stale(
+            0,
+            10,
+            Duration::from_secs(1799),
+            Duration::from_secs(29),
+            limits
+        ));
+        assert!(pool_is_stale(
+            0,
+            10,
+            Duration::from_secs(1800),
+            Duration::ZERO,
+            limits
+        ));
+        assert!(pool_is_stale(
+            0,
+            10,
+            Duration::ZERO,
+            Duration::from_secs(30),
+            limits
+        ));
+
+        // `0` disables the corresponding recycling.
+        let disabled = PoolLimits {
+            max_lifetime: seconds(0),
+            max_idletime: seconds(0),
+        };
+        assert!(disabled.max_lifetime.is_none() && disabled.max_idletime.is_none());
+        assert!(!pool_is_stale(
+            0,
+            10,
+            Duration::from_secs(86_400),
+            Duration::from_secs(86_400),
+            disabled
+        ));
     }
 
     #[test]

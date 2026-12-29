@@ -278,14 +278,6 @@ impl ApiError {
         )
     }
 
-    /// PGRST003 for the permanent case: every pool slot is held by a session
-    /// that could not be reset, so no request can ever be served again.
-    pub fn connection_pool_exhausted(discarded: usize) -> Self {
-        Self::connection_pool_timeout().with_details(format!(
-            "{discarded} connections were discarded because their session could not be reset; restart the server to rebuild the pool"
-        ))
-    }
-
     /// PGRST300/PGRST301/PGRST302/PGRST303 - JWT handling.
     pub fn jwt(code: &'static str, message: impl Into<String>, status: StatusCode) -> Self {
         Self::new(status, code, message)
@@ -458,6 +450,5 @@ mod tests {
         let timeout = ApiError::connection_pool_timeout();
         assert_eq!(timeout.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(timeout.code, "PGRST003");
-        assert_eq!(ApiError::connection_pool_exhausted(10).code, "PGRST003");
     }
 }

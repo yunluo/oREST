@@ -14,8 +14,8 @@ Windows 部署要点。行为对齐依据本机参考源码 `D:\Python_Work\ref\
 | Oracle 客户端 | 本机未安装 Instant Client；因此选型优先纯 Rust 驱动，避免部署时依赖 Oracle Client DLL |
 | 参考实现 | PostgREST（Haskell）源码在本机，用于逐项对齐语法、状态码、错误码与响应头 |
 
-`Cargo.toml` 当前依赖已可离线编译，`cargo build` / `cargo test`（163 个单测 + 18 + 16 个集成测试，
-`--features oracle` 时 170 个单测）在两种配置下均通过，`orest.exe` 可启动并返回 PostgREST 形状的响应；
+`Cargo.toml` 当前依赖已可离线编译，`cargo build` / `cargo test`（167 个单测 + 18 + 16 个集成测试，
+`--features oracle` 时 177 个单测）在两种配置下均通过，`orest.exe` 可启动并返回 PostgREST 形状的响应；
 M1 已接上 `oracledb` 连接池与 schema cache 加载。
 
 ## 2. 技术栈选型
@@ -121,7 +121,7 @@ CSV/二进制/plan 输出在 M2/M4 落地，当前对未知可产出类型返回
 * 无 token → 使用 `db-anon-role`；有 token 但无 `role` claim → 同样回落到 anon（上游行为）。
 * 角色生效方式：连接池以 authenticator 身份连接，请求内 `DBMS_SESSION.SET_ROLE(:role)`，
   请求结束 `SET_ROLE('NONE')` + 清上下文 + 复位 schema 后归还连接（见 4.5）。
-* 复位失败、回滚失败或请求内 panic 时**连接不归还池**（fail-close，见 4.5）。
+* 复位失败、回滚失败或请求内 panic 时**连接不归还池**（fail-close，见 4.5），槽位用尽时整代池被替换。
 * claims 通过 `DBMS_SESSION.SET_CONTEXT('OREST', ...)` 暴露给数据库，等价于上游的
   `request.jwt.claims` GUC。
 
@@ -165,7 +165,7 @@ application/json; charset=utf-8`，并带 `Proxy-Status: orest; error=<code>`（
 | PGRST204/205 | 400/404 | 列 / 表不存在 |
 | PGRST300-303 | 500/401/401/401 | JWT |
 | PGRST002 | 503 | schema cache 不可用（未加载完成 / 数据库不可达） |
-| PGRST003 | 503 | 拿不到连接（池已关闭、建连失败，或池被「不可复位」的会话占满） |
+| PGRST003 | 503 | 拿不到连接（池已关闭、建连失败，或 `db-pool-acquisition-timeout` 内没有空闲槽位；换池后会自愈） |
 | PGRSTX00 | 500 | 没有 Oracle 错误号的驱动错误（协议/传输/内部 panic），不属于客户端问题 |
 
 **已定义但未接线的错误**：`PGRST101`（RPC 方法不允许，目前统一走 `PGRST117`）、`PGRST105`
@@ -311,9 +311,21 @@ one-to-many。`!hint` 优先匹配约束名，其次目标表名；歧义时 **P
 * **fail-close 的归还策略**：只有「请求体正常结束 + （失败时）回滚成功 + 复位成功」三者都成立，
   连接才回池。复位失败、回滚失败，或请求处理过程中 panic（`catch_unwind`）时，连接会被**丢弃**：
   `oracledb` 26.0.0-beta.7 没有「销毁池中连接」的公开 API（`Connection::close()` 和 `Drop` 都只是把连接
-  还给池），所以实现上是把连接对象泄漏掉，让它的池槽位永久处于 busy 状态。代价是进程会少一条可用连接，
-  换来的是绝不会把带角色/上下文的会话交给下一个请求；泄漏数量达到 `pool-size` 后请求快速失败
-  （PGRST003，提示重启），而不是永久阻塞在 `Pool::acquire`（该调用没有超时）。客户端看到的仍是原始错误。
+  还给池），所以被丢弃的连接连同它的槽位许可一起留在当前这一代池的「废弃物」列表里，绝不服务下一个请求。
+  客户端看到的仍是原始错误。
+* **池的可恢复性（不会因为丢弃而单调缩小）**：`OracleDatabase` 里保存的是**一代**连接池
+  （`PoolGeneration` = 池本体 + 每槽位一个 `Semaphore` 许可 + 废弃物列表）。每次请求先取一个许可
+  （`db-pool-acquisition-timeout` 超时即 PGRST003），再取连接；被丢弃的会话占住许可不放，于是信号量
+  准确反映「池还剩多少可用槽位」。当**所有槽位都被丢弃的会话占住**，或整代池到达
+  `db-pool-max-lifetime` / 空闲超过 `db-pool-max-idletime` 时，`with_session` 在开始处换一代池：
+  新建池 → 在写锁下整体替换 → 旧一代被释放（先把废弃物里的会话还给旧池，再随旧池一起关闭），
+  因此 PGRST003 只是暂时状态，不需要重启进程。
+  换池时正在执行的老请求不受影响：连接到手后就不再碰池，也不再持锁。
+* **与 PostgREST 的四项池配置对齐**：`db-pool`（最大连接数，默认 10）、
+  `db-pool-acquisition-timeout`（等连接的秒数，默认 10，旧名 `db-pool-timeout` 也接受）、
+  `db-pool-max-lifetime`（默认 1800 秒）、`db-pool-max-idletime`（默认 30 秒），后两项为 `0` 表示关闭回收。
+  驱动只提供最小/最大连接数与 ping 间隔，因此寿命与空闲是按**整代池**回收的，且在请求开始时惰性判断
+  （下一次请求先换池再干活），不是后台逐连接回收 —— 对「换库/故障切换后不使用旧连接」的目标等价。
 * **NLS**：每个请求开始、执行任何业务语句之前，把 `NLS_DATE_FORMAT` / `NLS_TIMESTAMP_FORMAT` /
   `NLS_TIMESTAMP_TZ_FORMAT` 设为 ISO-8601（`YYYY-MM-DD"T"HH24:MI:SS` 等），否则文本绑定到 `DATE`/
   `TIMESTAMP` 列会按服务器 locale 解析而报 `ORA-01861`。放在请求开始时执行，是为了让
@@ -417,6 +429,7 @@ DML-in-CTE，也没有 `RETURNING <json>`，驱动同样不支持 `RETURNING ...
 | `DBMS_SESSION.SET_ROLE('NONE')` | 会话复位用它禁用角色 | 对**属于 `DEFAULT ROLE` 的角色**，`SET_ROLE('NONE')` 会回落到默认角色而不是「无角色」；若如此，需要显式禁用每个默认角色或让连接用户没有默认角色 |
 | `ALTER SESSION SET NLS_*` | 每个请求开始时设置三项 ISO 格式，且放在请求第一条业务语句之前 | 该语句是否隐式提交当前事务；放在请求开始处执行，即便提交也落在请求事务之外，但 NLS 是否会被后续 `SET ROLE` 等语句重置仍需确认 |
 | `INSERT ... VALUES (DEFAULT, ...)` | `POST {}` 与批插用 `DEFAULT` 关键字列出表的所有列 | `DEFAULT` 关键字在 `VALUES`/`INSERT ALL` 里的可用性与生成列（虚拟列）行为；若虚拟列被算进列清单会报 ORA-54013 |
+| 换池时旧池的关闭 | 旧一代池被替换时先清空废弃物列表（会话归还旧池），再由 `Pool::drop → close()` 关闭整代池 | `Pool::close()` 在有 busy 连接时会失败（此时后续归还仍会释放）。需在真库上确认反复换池后 `v$session` 的连接数不增长 |
 
 ## 5. 工程骨架（当前状态）
 
@@ -464,12 +477,14 @@ spread）与聚合；写路径（`POST`/`PATCH`/`DELETE` + upsert，`Prefer: ret
 max-affected`，`Location`/`Content-Range`/`Preference-Applied`）；`GET|POST /rpc/{name}`；由
 SchemaCache 生成的 OpenAPI 3.1；JWT 的 role/claims 在读、写、RPC 三条路径上都落到
 `DBMS_SESSION.SET_ROLE`/`SET_CONTEXT` 与 `ALTER SESSION SET CURRENT_SCHEMA`（`db-jwt-context` 控制
-`SET_CONTEXT`）。`cargo test` 默认 163 个单测 + 18 + 16 个集成测试；`cargo test --features oracle`
-170 + 18 + 16，两种配置全绿，`cargo clippy --all-targets` 无 error（`result_large_err` 等 M0 既有告警仍在）。
+`SET_CONTEXT`）。`cargo test` 默认 167 个单测 + 18 + 16 个集成测试；`cargo test --features oracle`
+177 + 18 + 16，两种配置全绿，`cargo clippy --all-targets` 无 error（`result_large_err` 等 M0 既有告警仍在）。
 本机没有 Docker（`docker` 命令不存在），
 因此没有起 Oracle Free 容器，真库相关结论仍待第 8 节的 spike 复跑和 4.10 的待验证项。
 
-已完成并验证（M2 修复批次，全部离线）：复位失败/回滚失败/panic 时连接不归还池（fail-close）；
+已完成并验证（M2 修复批次，全部离线）：复位失败/回滚失败/panic 时连接不归还池（fail-close），
+槽位占满/到达寿命/空闲超限时整代连接池被替换（PGRST003 不再需要重启才能恢复），池参数与 PostgREST 的
+`db-pool`/`db-pool-acquisition-timeout`/`db-pool-max-lifetime`/`db-pool-max-idletime` 对齐；
 `GET /` 与其它端点一样鉴权；嵌入资源的 `order` 使用子查询别名；过滤/排序/逻辑树保留 JSON 路径且一律取文本；
 复合外键两侧列按 `POSITION` 配对；`neq` 落 `<>`；会话 NLS 固定为 ISO-8601；`IN` 列表与 `ROWID IN` 超过
 1000 项自动分块；upsert 批次列集不一致报 PGRST102；`POST {}` 用 `DEFAULT` 列默认值插入；`Content-Range`/
@@ -543,7 +558,7 @@ spike 分两部分：可离线验证的结论落在 `src/db/oracle.rs`（生产�
 | `SET_CONTEXT` 前提 | 未创建 `OREST` 上下文命名空间时 `DBMS_SESSION.SET_CONTEXT` 报 ORA-01031，因此用 `db-jwt-context`（默认 false）控制；spike 的 `session context` 检查会报告该前置条件 | `spike` 的 `session context`（需真库） |
 | 每角色一个连接池 | 暂不需要：单池 + 每请求 `SET_ROLE` 已与上游语义等价；代理连接留到 M4 做更强隔离 | 设计决策，见 4.5 |
 | `CONTAINS()` 全文检索 | 需要 Oracle Text 索引，缺索引时报 ORA-20000/DRG-10599；M2 落地时在错误提示中说明 | 待 M2 |
-| 无法复位时销毁连接 | `oracledb` 26.0.0-beta.7 没有「销毁池中连接」的 API：`Connection::close()` 与 `Drop` 都只是归还池（只有传输层已坏时才由池自己丢弃）。因此复位/回滚失败或请求内 panic 时把连接对象泄漏掉，池槽位永久 busy，泄漏数达到 `db-pool` 上限后请求快速失败 PGRST003 | `src/db/oracle.rs::run_guarded` 单测（注入复位/回滚失败与 panic）；无需真库 |
+| 无法复位时销毁连接 | `oracledb` 26.0.0-beta.7 没有「销毁池中连接」的 API：`Connection::close()` 与 `Drop` 都只是归还池（只有传输层已坏时才由池自己丢弃）。因此复位/回滚失败或请求内 panic 时把连接留在当前一代池的废弃物列表里（连同槽位许可），槽位占满或到达寿命/空闲上限时整代池被替换，旧池关闭时这些物理连接一并释放 | `src/db/oracle.rs` 单测：注入复位/回滚失败与 panic 的 `run_guarded`、`pool_is_stale`、`pool_config`；换池本身需真库 |
 | `NLS_*_FORMAT` | 每请求开始时把日期/时间戳格式固定为 ISO-8601，文本绑定才能正确隐式转换；`ALTER SESSION` 是否隐式提交仍待真库确认（放在请求第一条业务语句之前，提交也落在请求事务之外） | `src/db/session.rs::nls_formats` 单测（语句形状）；真库结论见 4.10 |
 
 对真库复跑（输出 `PASS/FAIL/UNKNOWN`，退出码非 0 表示有失败项）：

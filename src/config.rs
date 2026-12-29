@@ -59,6 +59,15 @@ pub struct DbConfig {
     pub connect_string: String,
     pub pool_size: u32,
     pub pool_min: u32,
+    /// `db-pool-acquisition-timeout` / `db-pool-timeout`: seconds to wait for a
+    /// free pool slot before the request fails with PGRST003.
+    pub pool_acquisition_timeout: u64,
+    /// `db-pool-max-lifetime`: seconds after which the pool connections are
+    /// recycled; 0 disables the recycling.
+    pub pool_max_lifetime: u64,
+    /// `db-pool-max-idletime`: seconds of inactivity after which the pool
+    /// connections are recycled; 0 disables the recycling.
+    pub pool_max_idletime: u64,
     /// Exposed schemas; the first one is the default (`Accept-Profile`).
     pub schemas: Vec<String>,
     pub extra_search_path: Vec<String>,
@@ -108,6 +117,9 @@ impl Default for AppConfig {
                 connect_string: "localhost:1521/orclpdb".to_string(),
                 pool_size: 10,
                 pool_min: 1,
+                pool_acquisition_timeout: 10,
+                pool_max_lifetime: 1800,
+                pool_max_idletime: 30,
                 schemas: Vec::new(),
                 extra_search_path: Vec::new(),
                 anon_role: None,
@@ -186,6 +198,21 @@ impl AppConfig {
         if let Some(value) = values.get("db-pool-min") {
             config.db.pool_min = parse_number("db-pool-min", value)?;
         }
+        // PostgREST renamed `db-pool-timeout` to `db-pool-acquisition-timeout`;
+        // both names are accepted, the new one wins.
+        if let Some(value) = values
+            .get("db-pool-acquisition-timeout")
+            .or_else(|| values.get("db-pool-timeout"))
+        {
+            config.db.pool_acquisition_timeout =
+                parse_number("db-pool-acquisition-timeout", value)?;
+        }
+        if let Some(value) = values.get("db-pool-max-lifetime") {
+            config.db.pool_max_lifetime = parse_number("db-pool-max-lifetime", value)?;
+        }
+        if let Some(value) = values.get("db-pool-max-idletime") {
+            config.db.pool_max_idletime = parse_number("db-pool-max-idletime", value)?;
+        }
         if let Some(value) = values.get("db-max-rows") {
             config.db.max_rows = Some(parse_number("db-max-rows", value)?);
         }
@@ -242,6 +269,9 @@ impl AppConfig {
             return Err(ConfigError::Invalid(
                 "db-pool-min cannot be greater than db-pool".into(),
             ));
+        }
+        if config.db.pool_size == 0 {
+            return Err(ConfigError::Invalid("db-pool must be at least 1".into()));
         }
         Ok(config)
     }
@@ -378,6 +408,73 @@ mod tests {
         let config = AppConfig::from_values(&values).unwrap();
         assert_eq!(config.db.schemas, vec!["API".to_string()]);
         assert_eq!(config.server.port, 3000);
+    }
+
+    fn uri_only() -> HashMap<String, String> {
+        let mut values = HashMap::new();
+        values.insert(
+            "db-uri".to_string(),
+            "oracle://api:secret@dbhost:1521/orclpdb".to_string(),
+        );
+        values
+    }
+
+    #[test]
+    fn pool_defaults_match_postgrest() {
+        let config = AppConfig::from_values(&uri_only()).unwrap();
+        assert_eq!(config.db.pool_size, 10);
+        assert_eq!(config.db.pool_acquisition_timeout, 10);
+        assert_eq!(config.db.pool_max_lifetime, 1800);
+        assert_eq!(config.db.pool_max_idletime, 30);
+    }
+
+    #[test]
+    fn parses_the_pool_settings() {
+        let mut values = uri_only();
+        for (key, value) in [
+            ("db-pool", "20"),
+            ("db-pool-acquisition-timeout", "5"),
+            ("db-pool-max-lifetime", "600"),
+            ("db-pool-max-idletime", "15"),
+        ] {
+            values.insert(key.to_string(), value.to_string());
+        }
+        let config = AppConfig::from_values(&values).unwrap();
+        assert_eq!(config.db.pool_size, 20);
+        assert_eq!(config.db.pool_acquisition_timeout, 5);
+        assert_eq!(config.db.pool_max_lifetime, 600);
+        assert_eq!(config.db.pool_max_idletime, 15);
+    }
+
+    #[test]
+    fn accepts_the_legacy_pool_timeout_name() {
+        let mut values = uri_only();
+        values.insert("db-pool-timeout".to_string(), "4".to_string());
+        assert_eq!(
+            AppConfig::from_values(&values)
+                .unwrap()
+                .db
+                .pool_acquisition_timeout,
+            4
+        );
+
+        // When both names are present the current one wins.
+        values.insert("db-pool-acquisition-timeout".to_string(), "7".to_string());
+        assert_eq!(
+            AppConfig::from_values(&values)
+                .unwrap()
+                .db
+                .pool_acquisition_timeout,
+            7
+        );
+    }
+
+    #[test]
+    fn rejects_an_empty_pool() {
+        let mut values = uri_only();
+        values.insert("db-pool".to_string(), "0".to_string());
+        values.insert("db-pool-min".to_string(), "0".to_string());
+        assert!(AppConfig::from_values(&values).is_err());
     }
 
     #[test]
