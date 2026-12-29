@@ -18,6 +18,7 @@ pub mod db;
 pub mod error;
 pub mod openapi;
 pub mod plan;
+pub mod queries;
 pub mod query;
 pub mod schema;
 pub mod server;

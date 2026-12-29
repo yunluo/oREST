@@ -18,7 +18,7 @@
 //! * `Connection::set_call_timeout` implements `statement_timeout`.
 
 use std::io::Read as _;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,16 +26,13 @@ use async_trait::async_trait;
 use oracledb::{Connection, Pool, PoolConfig, ToDbValue};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
 
-use crate::config::{AppConfig, DbConfig, IdentifierCase};
+use crate::config::{DbConfig, IdentifierCase};
 use crate::db::session;
 use crate::db::{Database, DbJob, DbSession, QueryOutcome};
 use crate::error::{ApiError, ora_code};
 use crate::schema::SchemaCache;
 use crate::schema::load;
 use crate::sql::{BindValue, SqlQuery};
-
-/// How long the background task waits before retrying the schema cache load.
-const SCHEMA_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 /// How often an idle pooled connection is pinged before being reused.
 const PING_INTERVAL: Duration = Duration::from_secs(60);
@@ -732,79 +729,26 @@ pub fn driver_error(error: oracledb::Error) -> ApiError {
     ApiError::from_db(code.as_deref(), message, None)
 }
 
-/// Creates the pool and loads the schema cache, retrying in the background when
-/// the database is not reachable yet (PostgREST keeps serving 503 until the
-/// cache can be loaded).
-pub async fn start(
-    config: &AppConfig,
-    schema: Arc<RwLock<SchemaCache>>,
-    loaded: Arc<AtomicBool>,
-) -> Result<Arc<dyn Database>, ApiError> {
-    let database = Arc::new(OracleDatabase::connect(&config.db)?);
-    let schemas = config.db.schemas.clone();
-    let identifier_case = config.db.identifier_case;
-    match load_schema(&database, &schemas, identifier_case).await {
-        Ok(cache) => {
-            tracing::info!(
-                relations = cache.relations().count(),
-                routines = cache.routines().count(),
-                "schema cache loaded"
-            );
-            *schema.write().await = cache;
-            loaded.store(true, Ordering::Relaxed);
-        }
-        Err(error) => {
-            tracing::error!(%error, "could not load the schema cache; retrying in the background");
-            spawn_retry(database.clone(), schemas, identifier_case, schema, loaded);
-        }
+impl OracleDatabase {
+    /// Loads a fresh schema cache from the data dictionary through this pool.
+    ///
+    /// The caller owns the generation that publishes the result: a failed load
+    /// must leave the previous cache serving, so nothing is written here.
+    pub async fn load_schema(
+        &self,
+        schemas: &[String],
+        identifier_case: IdentifierCase,
+    ) -> Result<SchemaCache, ApiError> {
+        let schemas = schemas.to_vec();
+        self.with_session(move |session| load::load(session, &schemas, identifier_case))
+            .await
     }
-    Ok(database)
-}
-
-async fn load_schema(
-    database: &Arc<OracleDatabase>,
-    schemas: &[String],
-    identifier_case: IdentifierCase,
-) -> Result<SchemaCache, ApiError> {
-    let schemas = schemas.to_vec();
-    database
-        .with_session(move |session| load::load(session, &schemas, identifier_case))
-        .await
-}
-
-fn spawn_retry(
-    database: Arc<OracleDatabase>,
-    schemas: Vec<String>,
-    identifier_case: IdentifierCase,
-    schema: Arc<RwLock<SchemaCache>>,
-    loaded: Arc<AtomicBool>,
-) {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(SCHEMA_RETRY_INTERVAL);
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            match load_schema(&database, &schemas, identifier_case).await {
-                Ok(cache) => {
-                    tracing::info!(
-                        relations = cache.relations().count(),
-                        "schema cache loaded after retrying"
-                    );
-                    *schema.write().await = cache;
-                    loaded.store(true, Ordering::Relaxed);
-                    break;
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "the schema cache still cannot be loaded");
-                }
-            }
-        }
-    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::AppConfig;
 
     #[test]
     fn binds_are_typed_and_alive() {

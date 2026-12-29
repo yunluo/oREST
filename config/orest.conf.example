@@ -53,4 +53,17 @@ server-port = 3000
 # 根路径 OpenAPI：follow-privileges | ignore-privileges | disabled
 openapi-mode = "follow-privileges"
 
+# 自定义只读查询脚本（GET /_QUERIES/{location}/{name}）。
+# 脚本一律是磁盘上的 .read.sql 文件：queries-path/<location>/<name>.read.sql。
+# 不设置 queries-path 时该功能关闭。
+# queries-path = "./queries"
+# 打开后默认拒绝：只有 queries-scripts 列出的脚本可执行（* 匹配任意段）。
+# 需要 jwt-secret，否则 ACL 会被忽略并打印告警。
+# queries-restrict = true
+# queries-scripts = "reports/*, ops/health"
+
+# POST /_reload 的共享密钥（请求头 X-OREST-Reload-Token）。
+# 不设置时该端点不存在。用于在配置、schema cache、查询脚本变更后重建并原子切换。
+# server-reload-token = "REPLACE_WITH_A_RANDOM_TOKEN"
+
 log-level = "info"

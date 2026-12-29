@@ -9,9 +9,10 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::queries::{Queries, ScriptInfo};
 use crate::schema::{Column, ColumnType, Relation, Routine, SchemaCache};
 
-pub fn document(cache: &SchemaCache, version: &str) -> Value {
+pub fn document(cache: &SchemaCache, queries: &Queries, version: &str) -> Value {
     let mut paths = Map::new();
     let mut schemas = Map::new();
 
@@ -29,6 +30,12 @@ pub fn document(cache: &SchemaCache, version: &str) -> Value {
             format!("/rpc/{}", routine.url_name()),
             routine_path(routine),
         );
+    }
+
+    // Query scripts are listed only when the caller may execute them, so the
+    // document keeps following privileges like the rest of it.
+    for script in queries.list() {
+        paths.insert(script_path(&script), script_document(&script));
     }
 
     json!({
@@ -49,6 +56,31 @@ pub fn document(cache: &SchemaCache, version: &str) -> Value {
 
 fn path_of(relation: &Relation) -> String {
     format!("/{}", relation.name)
+}
+
+fn script_path(script: &ScriptInfo) -> String {
+    format!("/_QUERIES/{}/{}", script.location, script.name)
+}
+
+/// A script's parameters are the ones it binds, which cannot be known without
+/// reading the file, so the operation documents the contract instead: the
+/// response is an array of the script's JSON documents.
+fn script_document(script: &ScriptInfo) -> Value {
+    json!({
+        "get": {
+            "summary": format!("Query script {}/{}", script.location, script.name),
+            "description": "A read-only SQL script. Query parameters are bound by the script.",
+            "responses": {
+                "200": {
+                    "description": "OK",
+                    "content": {"application/json": {"schema": {"type": "array", "items": {"type": "object"}}}}
+                },
+                "400": {"description": "Missing or invalid script parameter"},
+                "403": {"description": "Not permitted by queries-scripts"},
+                "404": {"description": "Unknown script"}
+            }
+        }
+    })
 }
 
 fn relation_path(relation: &Relation) -> Value {
@@ -259,17 +291,19 @@ mod tests {
 
     #[test]
     fn describes_tables_and_routines() {
-        let document = document(&cache(), "0.1.0");
+        let document = document(&cache(), &Queries::disabled(), "0.1.0");
         assert_eq!(document["openapi"], "3.1.0");
         assert_eq!(document["info"]["version"], "0.1.0");
         assert!(document["paths"]["/TODOS"]["get"].is_object());
         assert!(document["paths"]["/TODOS"]["post"]["requestBody"].is_object());
         assert!(document["paths"]["/rpc/ADD_ONE"]["post"].is_object());
+        // Without a queries directory there is nothing to list.
+        assert!(document["paths"].get("/_QUERIES/reports/active").is_none());
     }
 
     #[test]
     fn schemas_follow_oracle_types() {
-        let document = document(&cache(), "0.1.0");
+        let document = document(&cache(), &Queries::disabled(), "0.1.0");
         let schema = &document["components"]["schemas"]["TODOS"];
         assert_eq!(schema["properties"]["ID"]["type"], "integer");
         assert_eq!(schema["properties"]["DONE_AT"]["format"], "date-time");
@@ -279,7 +313,7 @@ mod tests {
 
     #[test]
     fn common_parameters_are_shared() {
-        let document = document(&cache(), "0.1.0");
+        let document = document(&cache(), &Queries::disabled(), "0.1.0");
         let parameters = &document["components"]["parameters"];
         assert_eq!(parameters["limit"]["schema"]["type"], "integer");
         assert_eq!(parameters["prefer"]["in"], "header");

@@ -7,21 +7,19 @@
 //! behaviour is checked by `cargo run --features oracle --bin spike` against a
 //! real database.
 
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
-use orest::auth::JwtAuthenticator;
 use orest::config::{AppConfig, IdentifierCase};
 use orest::db::{Database, DbJob, DbSession, QueryOutcome};
 use orest::error::ApiError;
+use orest::queries::Queries;
 use orest::schema::{
     Cardinality, Column, ColumnType, Relation, RelationKind, Relationship, SchemaCache,
 };
-use orest::server::{AppState, router};
+use orest::server::{AppParts, AppState, router};
 use orest::sql::{BindValue, SqlQuery};
-use tokio::sync::RwLock;
 use tower::ServiceExt;
 
 #[derive(Debug, Clone)]
@@ -211,12 +209,13 @@ fn state_configured(
         target_columns: vec!["PROJECT_ID".to_string()],
         cardinality: Cardinality::OneToMany,
     });
-    Arc::new(AppState {
-        auth: Arc::new(JwtAuthenticator::from_config(&config.auth)),
-        schema: Arc::new(RwLock::new(schema)),
-        schema_loaded: Arc::new(AtomicBool::new(loaded)),
-        db: Arc::new(database),
-        config: Arc::new(config),
+    AppState::new(AppParts {
+        config,
+        schema,
+        database: Arc::new(database),
+        queries: Queries::disabled(),
+        schema_loaded: loaded,
+        config_path: None,
     })
 }
 

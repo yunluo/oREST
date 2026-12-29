@@ -6,23 +6,21 @@
 //! (status codes, `Location`, `Preference-Applied`), which is everything a real
 //! database is not needed for.
 
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
-use orest::auth::JwtAuthenticator;
 use orest::config::{AppConfig, IdentifierCase};
 use orest::db::{Database, DbJob, DbSession, QueryOutcome};
 use orest::error::ApiError;
+use orest::queries::Queries;
 use orest::schema::{
     Column, ColumnType, ParamMode, Relation, RelationKind, Routine, RoutineParam, SchemaCache,
 };
-use orest::server::{AppState, router};
+use orest::server::{AppParts, AppState, router};
 use orest::sql::{BindValue, SqlQuery};
 use serde_json::json;
-use tokio::sync::RwLock;
 use tower::ServiceExt;
 
 #[derive(Debug, Clone)]
@@ -212,12 +210,13 @@ fn state(database: FakeDatabase) -> Arc<AppState> {
     config.db.anon_role = Some("anon".to_string());
     config.db.jwt_context = true;
     config.auth.jwt_secret = Some("secret".to_string());
-    Arc::new(AppState {
-        auth: Arc::new(JwtAuthenticator::from_config(&config.auth)),
-        schema: Arc::new(RwLock::new(cache())),
-        schema_loaded: Arc::new(AtomicBool::new(true)),
-        db: Arc::new(database),
-        config: Arc::new(config),
+    AppState::new(AppParts {
+        config,
+        schema: cache(),
+        database: Arc::new(database),
+        queries: Queries::disabled(),
+        schema_loaded: true,
+        config_path: None,
     })
 }
 

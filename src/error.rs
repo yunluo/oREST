@@ -278,6 +278,51 @@ impl ApiError {
         )
     }
 
+    /// PGRSTX01 - the query script is not in the queries directory.
+    pub fn script_not_found(location: &str, name: &str) -> Self {
+        Self::new(
+            StatusCode::NOT_FOUND,
+            "PGRSTX01",
+            format!("Could not find the query script '{location}/{name}'"),
+        )
+        .with_hint("Read scripts live in queries/<location>/<name>.read.sql and are addressed as /_QUERIES/<location>/<name>.")
+    }
+
+    /// PGRSTX02 - the script could not be read, compiled or rendered for this
+    /// request (missing or malformed parameter, invalid identifier, ...).
+    pub fn script_invalid(message: impl Into<String>, details: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "PGRSTX02", message)
+            .with_details(Value::String(details.into()))
+    }
+
+    /// PGRSTX03 - the script exists but `queries-scripts` does not allow it.
+    pub fn script_forbidden(location: &str, name: &str) -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "PGRSTX03",
+            format!("Query script '{location}/{name}' is not permitted"),
+        )
+        .with_hint("Add it to queries-scripts or turn queries-restrict off.")
+    }
+
+    /// PGRSTX04 - `/_reload` was called without the configured token.
+    pub fn reload_forbidden() -> Self {
+        Self::new(StatusCode::FORBIDDEN, "PGRSTX04", "Reload is not permitted")
+            .with_hint("Send the server-reload-token in the X-OREST-Reload-Token header.")
+    }
+
+    /// PGRSTX05 - a reload could not build the next generation; the previous
+    /// one keeps serving.
+    pub fn reload_failed(details: impl Into<Value>) -> Self {
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "PGRSTX05",
+            "Could not reload the configuration",
+        )
+        .with_details(details.into())
+        .with_hint("The previous generation is still serving; fix the cause and reload again.")
+    }
+
     /// PGRST300/PGRST301/PGRST302/PGRST303 - JWT handling.
     pub fn jwt(code: &'static str, message: impl Into<String>, status: StatusCode) -> Self {
         Self::new(status, code, message)
