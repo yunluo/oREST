@@ -1,11 +1,9 @@
 name: release
 
-# push 到 main：只构建 + 上传 artifact；
-# push v* tag：构建 + 创建 GitHub Release 并附上 zip；
-# 也可以在 Actions 页面手动触发（workflow_dispatch）。
+# 只有推送 v* tag 才触发构建并创建 GitHub Release（附 zip artifact）；
+# 推 main 不会启动 CI；也可以在 Actions 页面手动触发（workflow_dispatch）。
 on:
   push:
-    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
 
