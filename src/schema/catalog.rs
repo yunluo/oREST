@@ -89,11 +89,27 @@ fn wrap(
     schemas: &[String],
     legacy: bool,
 ) -> SqlQuery {
-    let binds: Vec<BindValue> = schemas
-        .iter()
-        .map(|schema| BindValue::Text(schema.clone()))
-        .collect();
-    let body = inner.replace("{schemas}", &schema_bind_list(schemas.len()));
+    // The driver requires one bind value per placeholder *occurrence* in a
+    // SQL statement (unlike PL/SQL, where a repeated name shares one bind).
+    // Queries such as `relations` use `{schemas}` in several subqueries, so
+    // every occurrence gets fresh positional placeholders and its own copy
+    // of the schema values instead of repeating `:1`.
+    let mut binds: Vec<BindValue> = Vec::new();
+    let mut body = String::with_capacity(inner.len());
+    let mut rest = inner;
+    while let Some(position) = rest.find("{schemas}") {
+        body.push_str(&rest[..position]);
+        let placeholders: Vec<String> = schemas
+            .iter()
+            .map(|schema| {
+                binds.push(BindValue::Text(schema.clone()));
+                format!(":{}", binds.len())
+            })
+            .collect();
+        body.push_str(&placeholders.join(", "));
+        rest = &rest[position + "{schemas}".len()..];
+    }
+    body.push_str(rest);
     if !legacy {
         let pairs: Vec<String> = columns
             .iter()
@@ -387,8 +403,34 @@ mod tests {
                 query.sql.contains(":1"),
                 "{label} does not bind its schemas"
             );
-            assert_eq!(query.binds.len(), 2, "{label} binds");
+            // The driver needs one value per placeholder occurrence, so each
+            // placeholder must appear exactly once and have one bind.
+            assert!(query.binds.len() >= 2, "{label} binds");
+            for index in 1..=query.binds.len() {
+                let placeholder = format!(":{index}");
+                assert_eq!(
+                    query.sql.matches(&placeholder).count(),
+                    1,
+                    "{label} placeholder {placeholder} must occur once"
+                );
+            }
             assert!(query.assembly.is_none(), "{label} carries an assembly");
+        }
+        // `relations` uses `{schemas}` in three subqueries: two schemas need
+        // six values, not two shared placeholders.
+        let relations = queries(&schemas, false, true).relations;
+        assert_eq!(relations.binds.len(), 6);
+        // The single-schema case (the one that failed at startup) must work
+        // the same way: three occurrences, three values.
+        let relations = queries(&["API".to_string()], false, true).relations;
+        assert_eq!(relations.binds.len(), 3);
+        for index in 1..=3 {
+            assert_eq!(
+                relations.sql.matches(&format!(":{index}")).count(),
+                1,
+                "{}",
+                relations.sql
+            );
         }
     }
 

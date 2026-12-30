@@ -712,9 +712,14 @@ impl Builder {
                 IsValue::False => format!("{column} = 0"),
             }),
             Operation::IsDistinctFrom(value) => {
-                let placeholder = self.bind(BindValue::Text(value.clone()));
+                // The driver binds one value per placeholder occurrence in a
+                // SQL statement, so each of the three references gets its own
+                // placeholder (repeating one `:1` would demand three values).
+                let first = self.bind(BindValue::Text(value.clone()));
+                let second = self.bind(BindValue::Text(value.clone()));
+                let third = self.bind(BindValue::Text(value.clone()));
                 Ok(format!(
-                    "({column} != {placeholder} OR ({column} IS NULL AND {placeholder} IS NOT NULL) OR ({column} IS NOT NULL AND {placeholder} IS NULL))"
+                    "({column} != {first} OR ({column} IS NULL AND {second} IS NOT NULL) OR ({column} IS NOT NULL AND {third} IS NULL))"
                 ))
             }
             Operation::Fts(_operator, language, value) => {
@@ -1579,6 +1584,24 @@ mod tests {
         let built = build_read(&read).unwrap();
         assert!(built.sql.contains("t.\"ID\" <> :1"), "{}", built.sql);
         assert_eq!(built.binds, vec![BindValue::Text("1".to_string())]);
+    }
+
+    #[test]
+    fn is_distinct_from_uses_one_placeholder_per_occurrence() {
+        let mut read = plan(vec![column("ID")]);
+        read.filters.push(ResolvedFilter {
+            column: "ID".to_string(),
+            json_path: Vec::new(),
+            op: OpExpr {
+                negate: false,
+                op: Operation::IsDistinctFrom("5".to_string()),
+            },
+        });
+        let built = build_read(&read).unwrap();
+        assert_eq!(built.binds.len(), 3, "{}", built.sql);
+        assert!(built.sql.contains("t.\"ID\" != :1"), "{}", built.sql);
+        assert!(built.sql.contains(":2 IS NOT NULL"), "{}", built.sql);
+        assert!(built.sql.contains(":3 IS NULL"), "{}", built.sql);
     }
 
     #[test]
