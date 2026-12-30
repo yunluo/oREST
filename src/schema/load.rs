@@ -5,7 +5,7 @@
 //! documents, which keeps the tricky part (name resolution, keys, relationship
 //! cardinality, routine signatures) unit-testable without a database.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -37,7 +37,14 @@ pub fn load(
     schemas: &[String],
     identifier_case: IdentifierCase,
 ) -> Result<SchemaCache, ApiError> {
-    let queries = catalog::queries(schemas);
+    let version = probe_version(session);
+    let queries = catalog::queries(
+        schemas,
+        version.is_some_and(|v| v < (12, 2)),
+        // Virtual columns exist from Oracle 11g on; 10g has no such dictionary
+        // column. An unknown version is already treated as modern elsewhere.
+        version.is_none_or(|(major, _)| major >= 11),
+    );
     let mut rows = CatalogRows::default();
     for (label, query) in queries.labelled() {
         let outcome = session.fetch(query)?;
@@ -52,7 +59,51 @@ pub fn load(
         };
         *target = outcome.rows;
     }
-    build(schemas, identifier_case, &rows)
+    let mut cache = build(schemas, identifier_case, &rows)?;
+    cache.set_version(version);
+    Ok(cache)
+}
+
+/// Detects the server version from the first probe that works. Both probes can
+/// legitimately fail (no grant for either view); the cache then runs without a
+/// version, which keeps the modern SQL dialect.
+fn probe_version(session: &mut dyn DbSession) -> Option<(u32, u32)> {
+    for query in catalog::version_probes() {
+        match session.fetch(&query) {
+            Ok(outcome) => {
+                if let Some(banner) = outcome.rows.first() {
+                    if let Some(version) = parse_version(banner) {
+                        return Some(version);
+                    }
+                }
+            }
+            Err(error) => tracing::debug!(%error, "a version probe is not readable"),
+        }
+    }
+    tracing::warn!(
+        "could not detect the Oracle version; assuming a modern server with JSON_OBJECT"
+    );
+    None
+}
+
+/// First `major.minor` pair in a banner such as `Oracle Database 10g Release
+/// 10.2.0.1.0 - Production` (or a bare `10.2.0.1.0` from
+/// `product_component_version`). Runs of digits and dots are read as version
+/// tokens, so the `10g` name itself cannot match: the letter ends the token.
+pub fn parse_version(text: &str) -> Option<(u32, u32)> {
+    for token in text.split(|ch: char| !(ch.is_ascii_digit() || ch == '.')) {
+        let numbers = token.split('.').collect::<Vec<_>>();
+        if numbers.len() >= 2
+            && numbers
+                .iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            if let (Ok(major), Ok(minor)) = (numbers[0].parse(), numbers[1].parse()) {
+                return Some((major, minor));
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,6 +130,10 @@ struct ColumnRow {
     column_id: Option<i32>,
     #[allow(dead_code)]
     hidden_column: String,
+    /// `YES` for a virtual column; selected as `'NO'` on 10g. Optional so
+    /// fixtures written before the column existed still deserialize.
+    #[serde(default)]
+    virtual_column: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -117,9 +172,11 @@ struct ForeignKeyRow {
 #[serde(rename_all = "UPPERCASE")]
 struct RoutineRow {
     owner: String,
+    /// Subprogram name (not the package): `ALL_ARGUMENTS` has no
+    /// `PROCEDURE_NAME` column.
     object_name: String,
+    /// Package the subprogram belongs to; absent for standalone routines.
     package_name: Option<String>,
-    procedure_name: Option<String>,
     argument_name: Option<String>,
     position: Option<i32>,
     #[allow(dead_code)]
@@ -129,12 +186,16 @@ struct RoutineRow {
     overload: Option<String>,
 }
 
+/// One row of `ALL_PROCEDURES`, used to fill in routines missing from
+/// `ALL_ARGUMENTS` (zero-argument procedures from 12.1.0.2 on). For a
+/// packaged subprogram `object_name` is the package and `procedure_name` the
+/// subprogram; for a standalone routine `procedure_name` repeats `object_name`
+/// (or is null).
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 struct SignatureRow {
     owner: String,
     object_name: String,
-    package_name: Option<String>,
     procedure_name: Option<String>,
     object_type: Option<String>,
 }
@@ -210,6 +271,10 @@ pub fn build(
             type_name: row.data_type,
             nullable: row.nullable.eq_ignore_ascii_case("Y"),
             position: row.column_id.unwrap_or(0).max(0) as u32,
+            virtual_column: row
+                .virtual_column
+                .as_deref()
+                .is_some_and(|value| value.eq_ignore_ascii_case("YES")),
         });
     }
 
@@ -375,44 +440,86 @@ fn is_unique(
 }
 
 fn build_routines(rows: Vec<RoutineRow>, signatures: Vec<SignatureRow>) -> Vec<Routine> {
-    let signature_map: HashMap<(String, String, String, String), String> = signatures
-        .into_iter()
-        .filter_map(|row| {
-            Some((
-                (
-                    row.owner,
-                    row.object_name,
-                    row.package_name.unwrap_or_default(),
-                    row.procedure_name.unwrap_or_default(),
-                ),
-                row.object_type?,
-            ))
-        })
-        .collect();
-
-    // One entry per (owner, object, package, procedure, overload).
-    type RoutineKey = (String, String, String, String, String);
-    let mut groups: Vec<(RoutineKey, Vec<RoutineRow>)> = Vec::new();
+    // One entry per (owner, package, name, overload). `ALL_ARGUMENTS` spells
+    // the subprogram name in `OBJECT_NAME` and the package in `PACKAGE_NAME`;
+    // `PROCEDURE_NAME` is not a column of that view.
+    type RoutineKey = (String, String, String, String);
+    let mut groups: Vec<(RoutineKey, Vec<RoutineRow>, Option<bool>)> = Vec::new();
     let mut index: HashMap<RoutineKey, usize> = HashMap::new();
+    let mut packages: HashSet<(String, String)> = HashSet::new();
     for row in rows {
+        let package = row.package_name.clone().unwrap_or_default();
+        if !package.is_empty() {
+            // A package is any name that appears as PACKAGE_NAME in
+            // ALL_ARGUMENTS; its own row in ALL_PROCEDURES has no procedure.
+            packages.insert((row.owner.clone(), package.clone()));
+        }
         let key = (
             row.owner.clone(),
+            package,
             row.object_name.clone(),
-            row.package_name.clone().unwrap_or_default(),
-            row.procedure_name.clone().unwrap_or_default(),
             row.overload.clone().unwrap_or_default(),
         );
         match index.get(&key) {
             Some(position) => groups[*position].1.push(row),
             None => {
                 index.insert(key.clone(), groups.len());
-                groups.push((key, vec![row]));
+                groups.push((key, vec![row], None));
+            }
+        }
+    }
+    // Every routine ALL_ARGUMENTS already described, by name (ignoring the
+    // overload). `ALL_PROCEDURES` must not add a second, parameterless copy
+    // for an overloaded routine: its rows are keyed by name and would
+    // overwrite the real signature in the cache.
+    let declared: HashSet<(String, String, String)> = groups
+        .iter()
+        .map(|((owner, package, name, _), _, _)| (owner.clone(), package.clone(), name.clone()))
+        .collect();
+
+    // `ALL_PROCEDURES` fills in the routines `ALL_ARGUMENTS` omits — zero-
+    // argument procedures disappear from it starting with Oracle 12.1.0.2.
+    // `OBJECT_TYPE` is the only way to tell a zero-argument function from a
+    // procedure there, since there is no return-type row to inspect.
+    for row in signatures {
+        let (package, name) = match row.procedure_name.filter(|name| !name.is_empty()) {
+            Some(procedure) if procedure.eq_ignore_ascii_case(&row.object_name) => {
+                (String::new(), row.object_name)
+            }
+            Some(procedure) => (row.object_name, procedure),
+            None => {
+                // For a standalone routine OBJECT_NAME is the routine itself
+                // and PROCEDURE_NAME is NULL or empty. A package row (same
+                // spelling, but a package known from ALL_ARGUMENTS) is not a
+                // callable routine.
+                if packages.iter().any(|(owner, package)| {
+                    *owner == row.owner && package.eq_ignore_ascii_case(&row.object_name)
+                }) {
+                    continue;
+                }
+                (String::new(), row.object_name)
+            }
+        };
+        if declared.contains(&(row.owner.clone(), package.clone(), name.clone())) {
+            continue;
+        }
+        let key = (row.owner, package, name, String::new());
+        let is_procedure = row.object_type.as_deref() != Some("FUNCTION");
+        match index.get(&key) {
+            Some(position) => {
+                if groups[*position].2.is_none() {
+                    groups[*position].2 = Some(is_procedure);
+                }
+            }
+            None => {
+                index.insert(key.clone(), groups.len());
+                groups.push((key, Vec::new(), Some(is_procedure)));
             }
         }
     }
 
     let mut routines = Vec::new();
-    for ((owner, object_name, package_name, procedure_name, _overload), mut params) in groups {
+    for ((owner, package_name, name, _overload), mut params, is_procedure) in groups {
         params.sort_by_key(|param| param.position.unwrap_or(i32::MAX));
         let return_type = params
             .iter()
@@ -433,19 +540,6 @@ fn build_routines(rows: Vec<RoutineRow>, signatures: Vec<SignatureRow>) -> Vec<R
             })
             .collect();
 
-        let object_type = signature_map
-            .get(&(
-                owner.clone(),
-                object_name.clone(),
-                package_name.clone(),
-                procedure_name.clone(),
-            ))
-            .map(String::as_str);
-        let name = if package_name.is_empty() {
-            object_name
-        } else {
-            procedure_name
-        };
         if name.is_empty() {
             continue;
         }
@@ -454,11 +548,10 @@ fn build_routines(rows: Vec<RoutineRow>, signatures: Vec<SignatureRow>) -> Vec<R
             package: (!package_name.is_empty()).then_some(package_name),
             name,
             params: parameters,
-            is_procedure: match object_type {
-                Some("PROCEDURE") => true,
-                Some(_) => false,
-                None => return_type.is_none(),
-            },
+            // A function has its return type at position 0 (`ARGUMENT_NAME`
+            // null); a procedure does not. For signature-only rows the
+            // `OBJECT_TYPE` decides.
+            is_procedure: return_type.is_none() && is_procedure.unwrap_or(true),
             return_type,
         });
     }
@@ -471,6 +564,30 @@ mod tests {
 
     fn rows(json: &[&str]) -> Vec<String> {
         json.iter().map(|row| row.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_the_version_out_of_banners() {
+        for (text, expected) in [
+            (
+                "Oracle Database 10g Enterprise Edition Release 10.2.0.1.0 - Production",
+                Some((10, 2)),
+            ),
+            (
+                "Oracle Database 19c Enterprise Edition Release 19.0.0.0.0 - Production",
+                Some((19, 0)),
+            ),
+            (
+                "Oracle Database 12c Standard Edition Release 12.2.0.1.0",
+                Some((12, 2)),
+            ),
+            ("10.2.0.1.0", Some((10, 2))),
+            ("Oracle7 Server Release 7.3.4.5.0", Some((7, 3))),
+            ("cannot read the version", None),
+            ("", None),
+        ] {
+            assert_eq!(parse_version(text), expected, "text was {text}");
+        }
     }
 
     fn catalog() -> CatalogRows {
@@ -496,11 +613,11 @@ mod tests {
                 r#"{"SOURCE_SCHEMA":"API","SOURCE_TABLE":"TODOS","CONSTRAINT_NAME":"FK_TODOS_PROJECT","SOURCE_COLUMN":"PROJECT_ID","POSITION":1,"TARGET_SCHEMA":"API","TARGET_TABLE":"PROJECTS","TARGET_COLUMN":"ID"}"#,
             ]),
             routines: rows(&[
-                r#"{"OWNER":"API","OBJECT_NAME":"ADD_ONE","PACKAGE_NAME":null,"PROCEDURE_NAME":null,"ARGUMENT_NAME":null,"POSITION":0,"SEQUENCE":1,"DATA_TYPE":"NUMBER","IN_OUT":"OUT","OVERLOAD":null}"#,
-                r#"{"OWNER":"API","OBJECT_NAME":"ADD_ONE","PACKAGE_NAME":null,"PROCEDURE_NAME":null,"ARGUMENT_NAME":"P_VALUE","POSITION":1,"SEQUENCE":2,"DATA_TYPE":"NUMBER","IN_OUT":"IN","OVERLOAD":null}"#,
+                r#"{"OWNER":"API","OBJECT_NAME":"ADD_ONE","PACKAGE_NAME":null,"ARGUMENT_NAME":null,"POSITION":0,"SEQUENCE":1,"DATA_TYPE":"NUMBER","IN_OUT":"OUT","OVERLOAD":null}"#,
+                r#"{"OWNER":"API","OBJECT_NAME":"ADD_ONE","PACKAGE_NAME":null,"ARGUMENT_NAME":"P_VALUE","POSITION":1,"SEQUENCE":2,"DATA_TYPE":"NUMBER","IN_OUT":"IN","OVERLOAD":null}"#,
             ]),
             routine_signatures: rows(&[
-                r#"{"OWNER":"API","OBJECT_NAME":"ADD_ONE","PACKAGE_NAME":null,"PROCEDURE_NAME":null,"OBJECT_TYPE":"FUNCTION"}"#,
+                r#"{"OWNER":"API","OBJECT_NAME":"ADD_ONE","PROCEDURE_NAME":"ADD_ONE","OBJECT_TYPE":"FUNCTION"}"#,
             ]),
         }
     }
@@ -587,6 +704,76 @@ mod tests {
         assert_eq!(routine.params.len(), 1);
         assert_eq!(routine.params[0].name, "P_VALUE");
         assert_eq!(routine.params[0].mode, ParamMode::In);
+    }
+
+    #[test]
+    fn packaged_and_zero_argument_routines_are_recognised() {
+        let rows = CatalogRows {
+            routines: rows(&[
+                // ALL_ARGUMENTS: OBJECT_NAME is the subprogram, PACKAGE_NAME
+                // the package it belongs to.
+                r#"{"OWNER":"API","OBJECT_NAME":"RUN","PACKAGE_NAME":"PKG","ARGUMENT_NAME":null,"POSITION":0,"SEQUENCE":1,"DATA_TYPE":"NUMBER","IN_OUT":"OUT","OVERLOAD":null}"#,
+                r#"{"OWNER":"API","OBJECT_NAME":"RUN","PACKAGE_NAME":"PKG","ARGUMENT_NAME":"P_ID","POSITION":1,"SEQUENCE":2,"DATA_TYPE":"NUMBER","IN_OUT":"IN","OVERLOAD":null}"#,
+            ]),
+            routine_signatures: rows(&[
+                // Zero-argument procedures are absent from ALL_ARGUMENTS on
+                // 12.1.0.2+ and come from ALL_PROCEDURES.
+                r#"{"OWNER":"API","OBJECT_NAME":"REFRESH","PROCEDURE_NAME":"REFRESH","OBJECT_TYPE":"PROCEDURE"}"#,
+                r#"{"OWNER":"API","OBJECT_NAME":"PKG","PROCEDURE_NAME":"RUN","OBJECT_TYPE":"FUNCTION"}"#,
+                // A package-level row (empty procedure name) is not a routine.
+                r#"{"OWNER":"API","OBJECT_NAME":"PKG","PROCEDURE_NAME":null,"OBJECT_TYPE":"PROCEDURE"}"#,
+            ]),
+            ..Default::default()
+        };
+        let cache = build(&["API".into()], IdentifierCase::Preserve, &rows).unwrap();
+
+        let packaged = cache.routine("API", "PKG.RUN").unwrap();
+        assert_eq!(packaged.package.as_deref(), Some("PKG"));
+        assert_eq!(packaged.name, "RUN");
+        assert!(!packaged.is_procedure);
+        assert_eq!(packaged.params.len(), 1);
+
+        let zero_arg = cache.routine("API", "REFRESH").unwrap();
+        assert!(zero_arg.is_procedure);
+        assert_eq!(zero_arg.package, None);
+        assert!(zero_arg.params.is_empty());
+        // The package itself is not exposed as a routine.
+        assert!(cache.routine("API", "PKG").is_none());
+    }
+
+    #[test]
+    fn signatures_do_not_add_phantoms_for_declared_or_standalone_routines() {
+        let rows = CatalogRows {
+            routines: rows(&[
+                // Two overloads of a packaged procedure, both with parameters.
+                r#"{"OWNER":"API","OBJECT_NAME":"OVERLOADED","PACKAGE_NAME":"PKG","ARGUMENT_NAME":null,"POSITION":0,"SEQUENCE":1,"DATA_TYPE":null,"IN_OUT":"OUT","OVERLOAD":"1"}"#,
+                r#"{"OWNER":"API","OBJECT_NAME":"OVERLOADED","PACKAGE_NAME":"PKG","ARGUMENT_NAME":"P_VALUE","POSITION":1,"SEQUENCE":2,"DATA_TYPE":"NUMBER","IN_OUT":"IN","OVERLOAD":"1"}"#,
+                r#"{"OWNER":"API","OBJECT_NAME":"OVERLOADED","PACKAGE_NAME":"PKG","ARGUMENT_NAME":null,"POSITION":0,"SEQUENCE":1,"DATA_TYPE":null,"IN_OUT":"OUT","OVERLOAD":"2"}"#,
+                r#"{"OWNER":"API","OBJECT_NAME":"OVERLOADED","PACKAGE_NAME":"PKG","ARGUMENT_NAME":"P_VALUE","POSITION":1,"SEQUENCE":2,"DATA_TYPE":"VARCHAR2","IN_OUT":"IN","OVERLOAD":"2"}"#,
+            ]),
+            routine_signatures: rows(&[
+                // ALL_PROCEDURES has no overload: the row must not create a
+                // parameterless duplicate that replaces the real routine.
+                r#"{"OWNER":"API","OBJECT_NAME":"PKG","PROCEDURE_NAME":"OVERLOADED","OBJECT_TYPE":"PROCEDURE"}"#,
+                // On some releases a standalone routine repeats OBJECT_NAME in
+                // PROCEDURE_NAME; on others PROCEDURE_NAME is null.
+                r#"{"OWNER":"API","OBJECT_NAME":"ZERO_ARG","PROCEDURE_NAME":null,"OBJECT_TYPE":"PROCEDURE"}"#,
+            ]),
+            ..Default::default()
+        };
+        let cache = build(&["API".into()], IdentifierCase::Preserve, &rows).unwrap();
+
+        let overloaded = cache.routine("API", "PKG.OVERLOADED").unwrap();
+        assert_eq!(
+            overloaded.params.len(),
+            1,
+            "the overload must keep its parameter"
+        );
+
+        let zero_arg = cache.routine("API", "ZERO_ARG").unwrap();
+        assert!(zero_arg.is_procedure);
+        assert!(zero_arg.package.is_none());
+        assert!(zero_arg.params.is_empty());
     }
 
     #[test]

@@ -47,10 +47,10 @@ pub fn build_insert(
 
     if rows.len() == 1 {
         let (columns, placeholders) = insert_row(&rows[0], table_columns, &mut binds)?;
-        return Ok(Some(SqlQuery {
-            sql: format!("INSERT INTO {target} ({columns}) VALUES ({placeholders})"),
-            binds: binds.values,
-        }));
+        return Ok(Some(SqlQuery::plain(
+            format!("INSERT INTO {target} ({columns}) VALUES ({placeholders})"),
+            binds.values,
+        )));
     }
 
     let mut sql = String::from("INSERT ALL");
@@ -59,10 +59,7 @@ pub fn build_insert(
         let _ = write!(sql, " INTO {target} ({columns}) VALUES ({placeholders})");
     }
     sql.push_str(" SELECT 1 FROM DUAL");
-    Ok(Some(SqlQuery {
-        sql,
-        binds: binds.values,
-    }))
+    Ok(Some(SqlQuery::plain(sql, binds.values)))
 }
 
 /// Column list and placeholder list of one inserted row.
@@ -144,7 +141,7 @@ pub fn build_merge(
                         "the '{column}' column is missing from one row of the upsert; every row must have the same columns"
                     ))
                 })?;
-            let value = row.values.get(index).cloned().unwrap_or(BindValue::Null);
+            let value = merge_bind_value(row.values.get(index).cloned().unwrap_or(BindValue::Null));
             let placeholder = binds.bind(value);
             parts.push(format!("{placeholder} AS {}", quote(column)));
         }
@@ -162,10 +159,18 @@ pub fn build_merge(
         on.join(" AND ")
     );
     if update_on_conflict {
+        // Oracle rejects updating a column referenced in the ON clause
+        // (ORA-38104), so the conflict target columns are not reassigned.
         let assignments: Vec<String> = columns
             .iter()
+            .filter(|column| !conflict_columns.contains(column))
             .map(|column| format!("t.{} = s.{}", quote(column), quote(column)))
             .collect();
+        if assignments.is_empty() {
+            return Err(ApiError::invalid_body(
+                "a merge-duplicates upsert needs at least one non-conflict column to update",
+            ));
+        }
         let _ = write!(
             sql,
             " WHEN MATCHED THEN UPDATE SET {}",
@@ -182,10 +187,23 @@ pub fn build_merge(
             .collect::<Vec<_>>()
             .join(", ")
     );
-    Ok(Some(SqlQuery {
-        sql,
-        binds: binds.values,
-    }))
+    Ok(Some(SqlQuery::plain(sql, binds.values)))
+}
+
+/// A `MERGE ... USING (SELECT ... UNION ALL SELECT ...)` needs every branch's
+/// corresponding expression to share one datatype; Oracle raises `ORA-01790`
+/// otherwise. Binds are typed by the driver (`NUMBER` for whole numbers that
+/// fit an `i64`, `VARCHAR2` for text and `NULL`), so a batch mixing `1`, `1.5`
+/// and `null` in one column would split into both types. Every MERGE value is
+/// therefore bound as text, which is one type across all branches; the session
+/// pins `NLS_NUMERIC_CHARACTERS` and the ISO date/timestamp formats, so the
+/// implicit conversion back to the column type stays exact.
+fn merge_bind_value(value: BindValue) -> BindValue {
+    match value {
+        BindValue::Bool(flag) => BindValue::Text(if flag { "1" } else { "0" }.to_string()),
+        BindValue::Number(number) => BindValue::Text(number),
+        other => other,
+    }
 }
 
 pub fn build_update(
@@ -209,14 +227,14 @@ pub fn build_update(
         .collect();
     let placeholders: Vec<BindValue> = rowids.iter().cloned().map(BindValue::Text).collect();
     let condition = crate::sql::in_list("ROWID", &placeholders, &mut |value| binds.bind(value));
-    Ok(SqlQuery {
-        sql: format!(
+    Ok(SqlQuery::plain(
+        format!(
             "UPDATE {} SET {} WHERE {condition}",
             ident::qualified(schema, relation),
             assignments.join(", ")
         ),
-        binds: binds.values,
-    })
+        binds.values,
+    ))
 }
 
 pub fn build_delete(schema: &str, relation: &str, rowids: &[String]) -> Result<SqlQuery, ApiError> {
@@ -226,13 +244,13 @@ pub fn build_delete(schema: &str, relation: &str, rowids: &[String]) -> Result<S
     let mut binds = Binds::default();
     let values: Vec<BindValue> = rowids.iter().cloned().map(BindValue::Text).collect();
     let condition = crate::sql::in_list("ROWID", &values, &mut |value| binds.bind(value));
-    Ok(SqlQuery {
-        sql: format!(
+    Ok(SqlQuery::plain(
+        format!(
             "DELETE FROM {} WHERE {condition}",
             ident::qualified(schema, relation)
         ),
-        binds: binds.values,
-    })
+        binds.values,
+    ))
 }
 
 fn render_columns(columns: &[String]) -> String {
@@ -361,8 +379,53 @@ mod tests {
             .unwrap();
         assert_eq!(
             built.sql,
-            "MERGE INTO \"API\".\"TODOS\" t USING (SELECT :1 AS \"ID\", :2 AS \"TITLE\" FROM DUAL) s ON (t.\"ID\" = s.\"ID\") WHEN MATCHED THEN UPDATE SET t.\"ID\" = s.\"ID\", t.\"TITLE\" = s.\"TITLE\" WHEN NOT MATCHED THEN INSERT (\"ID\", \"TITLE\") VALUES (s.\"ID\", s.\"TITLE\")"
+            "MERGE INTO \"API\".\"TODOS\" t USING (SELECT :1 AS \"ID\", :2 AS \"TITLE\" FROM DUAL) s ON (t.\"ID\" = s.\"ID\") WHEN MATCHED THEN UPDATE SET t.\"TITLE\" = s.\"TITLE\" WHEN NOT MATCHED THEN INSERT (\"ID\", \"TITLE\") VALUES (s.\"ID\", s.\"TITLE\")"
         );
+        // The ON-clause column (`ID`) is never in UPDATE SET (ORA-38104).
+        assert!(!built.sql.contains("SET t.\"ID\""), "{}", built.sql);
+    }
+
+    #[test]
+    fn merge_binds_every_value_as_text_so_union_branches_share_a_type() {
+        let rows = vec![
+            row(
+                &["ID", "AMOUNT"],
+                vec![
+                    BindValue::Number("1".to_string()),
+                    BindValue::Number("10".to_string()),
+                ],
+            ),
+            row(
+                &["ID", "AMOUNT"],
+                vec![
+                    BindValue::Number("2".to_string()),
+                    BindValue::Number("1.5".to_string()),
+                ],
+            ),
+            row(
+                &["ID", "AMOUNT"],
+                vec![BindValue::Number("3".to_string()), BindValue::Null],
+            ),
+            row(
+                &["ID", "AMOUNT"],
+                vec![BindValue::Number("4".to_string()), BindValue::Bool(true)],
+            ),
+        ];
+        let built = build_merge("API", "TODOS", &rows, &["ID".to_string()], true)
+            .unwrap()
+            .unwrap();
+        assert!(
+            built
+                .binds
+                .iter()
+                .all(|bind| matches!(bind, BindValue::Text(_) | BindValue::Null)),
+            "{:?}",
+            built.binds
+        );
+        assert_eq!(built.binds[1], BindValue::Text("10".to_string()));
+        assert_eq!(built.binds[3], BindValue::Text("1.5".to_string()));
+        // A boolean keeps its numeric representation inside the text bind.
+        assert_eq!(built.binds[7], BindValue::Text("1".to_string()));
     }
 
     #[test]

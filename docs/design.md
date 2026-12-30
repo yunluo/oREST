@@ -216,10 +216,10 @@ Oracle 未加引号的标识符被折叠为大写，加了引号的按原样存�
 | `VECTOR`（23ai） | 数字数组 | M4 |
 
 所有值都以 **`VARCHAR2` 绑定**（`BindValue::Text`），日期/时间戳交给 Oracle 按会话的
-`NLS_DATE_FORMAT` / `NLS_TIMESTAMP_FORMAT` / `NLS_TIMESTAMP_TZ_FORMAT` 隐式转换。服务器默认 locale
-是 `DD-MON-RR`，会让 `?created_at=gt.2024-01-02T03:04:05` 直接报 `ORA-01861`，因此每个请求开始时把这三项
-固定成 ISO-8601（见 4.5）。`BindValue::Bool` 走 `BOOLEAN` 绑定，在 19c 及更早版本上不可用（风险保留，
-待真库验证）。
+`NLS_DATE_FORMAT` / `NLS_TIMESTAMP_FORMAT` / `NLS_TIMESTAMP_TZ_FORMAT` 以及
+`NLS_NUMERIC_CHARACTERS`（固定为 `.,`，JSON 小数点在 locale 下才能解析）隐式转换。服务器默认 locale
+是 `DD-MON-RR`，会让 `?created_at=gt.2024-01-02T03:04:05` 直接报 `ORA-01861`，因此每个请求开始时把这些项
+固定成 ISO-8601（见 4.5）。`BindValue::Bool` 绑定为 `NUMBER(1)` 的 1/0（23ai 前的 Oracle 拒绝 BOOLEAN 绑定）。
 
 ### 4.3 JSON 生成：放在数据库侧，按行输出
 
@@ -343,8 +343,9 @@ one-to-many。`!hint` 优先匹配约束名，其次目标表名；歧义时 **P
   部署脚本需先 `CREATE CONTEXT OREST USING ...`。
 * 因为 `SET_CONTEXT` 在未创建命名空间时会报 ORA-01031，该行为由 `db-jwt-context`
   （默认 `false`）开关控制；打开前必须先创建 `OREST` 上下文命名空间。
-* `db-pre-request` → 每请求执行一次 PL/SQL 过程（M3），可用查询参数 `?pre_request=...` 覆盖，
-  与上游一致。
+* `pre-request`（`[db.<名称>]` 组）→ 每请求在事务开头、主语句之前执行一次 PL/SQL 过程
+  （渲染为 `BEGIN "S"."P"; END;`；表读写、RPC、`/_QUERIES` 四条路径都执行）。
+  配置加载时校验过程名，写法 `API.PRE_REQUEST` 或 `PRE_REQUEST`。
 
 ### 4.7 RPC
 
@@ -367,7 +368,7 @@ one-to-many。`!hint` 优先匹配约束名，其次目标表名；歧义时 **P
 * 过程 → `BEGIN "S"."PKG"."P"(:1); END;`，响应 204；
 * `Prefer: return=minimal` → 204；
 * **未支持**（PGRST127）：`SYS_REFCURSOR` 结果集、`OUT`/`IN OUT` 参数。原因是当前驱动没有可用的
-  OUT 绑定/cursor 取数路径，先明确降级而不是给出不确定行为；`db-pre-request` 仍在 M3。
+  OUT 绑定/cursor 取数路径，先明确降级而不是给出不确定行为。
 
 ### 4.8 写路径：ROWID 方案（`src/plan/write.rs` + `src/sql/write.rs`）
 
@@ -396,7 +397,7 @@ DML-in-CTE，也没有 `RETURNING <json>`，驱动同样不支持 `RETURNING ...
   生效，与上游一致）；`Prefer: tx=rollback` 回滚而不提交；`Preference-Applied` 回显已生效的偏好。
 * upsert（`MERGE`）只有**一份列清单**，因此 `missing=default` 下批次内各行的列集必须一致，否则
   PGRST102（用 `missing=null` 可以补齐缺列）；SQL 层还会二次校验，避免把缺列静默填成 `NULL`。
-* 状态码：`POST` → 201（`Location: /{table}?pk=eq.<值>`，取第一行可定位的主键）；`PATCH`/`DELETE` →
+* 状态码：`POST` → 201（`Location: /{库名}/{table}?pk=eq.<值>`，取第一行可定位的主键）；`PATCH`/`DELETE` →
   200（`return=representation`）或 204；`PUT` → PGRST117。
 * `Content-Range` 在写响应里**总是**出现（上游 `Response.hs`）：`POST`/`DELETE` 是 `*/<影响行数>`
   （未请求计数时 `*/*`），`PATCH` 是 `0-(n-1)/<影响行数>`（未请求计数时 `0-(n-1)/*`，`n=0` 时左半段为 `*`）。
@@ -490,7 +491,7 @@ SchemaCache 生成的 OpenAPI 3.1；JWT 的 role/claims 在读、写、RPC 三�
 1000 项自动分块；upsert 批次列集不一致报 PGRST102；`POST {}` 用 `DEFAULT` 列默认值插入；`Content-Range`/
 206/416 按上游规则；`nulls=stripped` 穿透协商到 SQL；`db-max-rows` 收紧读路径分页。
 
-尚未接线：CSV/二进制输出、RPC 的 REF CURSOR/OUT 参数、`db-pre-request`、schema cache 自动重载
+尚未接线：CSV/二进制输出、RPC 的 REF CURSOR/OUT 参数、schema cache 自动重载
 （M3-M4）。驱动行为中依赖真库的结论见第 8 节。
 
 ## 6. 里程碑
@@ -512,7 +513,7 @@ SchemaCache 生成的 OpenAPI 3.1；JWT 的 role/claims 在读、写、RPC 三�
 
 **M3 写入与 RPC 的强一致补齐**
 * `UPDATE/DELETE ... RETURNING ... BULK COLLECT INTO` 或驱动的 OUT 绑定，让 `POST` 能返回由序列/
-  `IDENTITY` 生成的主键；RPC 的 REF CURSOR / OUT 参数；`db-pre-request`；
+  `IDENTITY` 生成的主键；RPC 的 REF CURSOR / OUT 参数；
 * 验收：状态码/`Location`/`Content-Range`/`Preference-Applied` 与上游一致。
 
 **M4 安全、可观测与部署**
@@ -524,21 +525,21 @@ SchemaCache 生成的 OpenAPI 3.1；JWT 的 role/claims 在读、写、RPC 三�
 
 ```powershell
 cargo build --release            # 产物: target\release\orest.exe
-.\target\release\orest.exe .\config\orest.conf
+.\target\release\orest.exe .\config\orest.toml
 ```
 
-* 配置来源：配置文件（PostgREST 的 `key = value` 格式）+ 环境变量，后者覆盖前者。
+* 配置来源：配置文件（TOML 格式）+ 环境变量，后者覆盖前者。
   变量名与 PostgREST 相同（`PGRST_DB_URI`、`PGRST_DB_SCHEMAS`、`PGRST_DB_ANON_ROLE`、
   `PGRST_JWT_SECRET`、`PGRST_DB_POOL`、`PGRST_DB_MAX_ROWS`、`PGRST_SERVER_HOST/PORT` 等），
   Oracle 专有项用 `OREST_*`（如 `OREST_DB_IDENTIFIER_CASE`、`OREST_DB_JWT_CONTEXT`）。
-  示例见 `config/orest.conf.example`。
+  示例见 `config/orest.toml.example`。
 * 连接串：`oracle://user:password@host:1521/service`（EZConnect）或 TNS 别名；密码支持百分号转义。
-* 服务化：用 `sc.exe create orest binPath= "...\orest.exe ...\orest.conf" start= auto`，
+* 服务化：用 `sc.exe create orest binPath= "...\orest.exe ...\orest.toml" start= auto`，
   或 WinSW/NSSM；服务账户需具备配置文件读权限与日志目录写权限。
 * 无 Oracle Client 依赖：不需要 `oci.dll`，也不需要 `TNS_ADMIN`（用 EZConnect 或显式
   `set_config_dir` 指向 `tnsnames.ora` 目录）。
 * 网络：防火墙放通 `server-port`；数据库侧建议 TLS（驱动支持单向/双向 TLS）。
-* 发布：`orest.exe` + `config\orest.conf` 两个文件即可；版本号通过 `orest --version` 获取，
+* 发布：`orest.exe` + `config\orest.toml` 两个文件即可；版本号通过 `orest --version` 获取，
   升级前备份配置，进程内 schema cache 会在启动时重建。
 
 ## 8. 驱动 spike 结论（M1）

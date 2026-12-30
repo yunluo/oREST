@@ -1,5 +1,6 @@
 //! HTTP layer: routing, content negotiation, and the read path.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,7 +22,7 @@ use crate::api::preferences::{
 };
 use crate::api::range::RangeQuery;
 use crate::auth::{AuthContext, JwtAuthenticator};
-use crate::config::{AppConfig, OpenApiMode};
+use crate::config::{AppConfig, AuthConfig, DbConfig, OpenApiMode, QueriesConfig, ServerConfig};
 use crate::db::{Database, DbJob, DbSession, QueryOutcome, UnavailableDatabase};
 use crate::error::ApiError;
 use crate::plan::write;
@@ -34,7 +35,7 @@ use crate::sql::{self, BindValue};
 /// How long the startup task waits before retrying a failed schema load.
 const SCHEMA_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
-/// One immutable generation of the application state.
+/// One immutable generation of one database.
 ///
 /// A reload builds a complete new generation — configuration, authenticator,
 /// schema cache, query scripts and connection pool — and swaps it in with a
@@ -44,119 +45,216 @@ const SCHEMA_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// released when the last request holding it finishes. A generation that fails
 /// to build is dropped before the swap, so the previous one keeps serving.
 pub struct Generation {
-    pub config: Arc<AppConfig>,
+    /// This database's URL prefix (lowercase), used by the OpenAPI document.
+    pub name: Arc<str>,
+    /// Process-level values (host, port, CORS, tokens, OpenAPI mode). The
+    /// same `ServerConfig` is shared by every database of a generation round.
+    pub server: Arc<ServerConfig>,
+    /// This database's own settings.
+    pub db_config: Arc<DbConfig>,
     pub auth: Arc<JwtAuthenticator>,
     pub schema: Arc<SchemaCache>,
     pub queries: Arc<Queries>,
     pub db: Arc<dyn Database>,
 }
 
-/// The state of one generation, as handed to [`AppState::new`].
-pub struct AppParts {
-    pub config: AppConfig,
+/// One database as handed to [`AppState::new`] (tests, and the startup path).
+pub struct DbParts {
+    pub name: String,
+    pub db: DbConfig,
     pub schema: SchemaCache,
     pub database: Arc<dyn Database>,
-    pub queries: Queries,
     /// Whether the schema cache was loaded successfully.
     pub schema_loaded: bool,
+}
+
+/// The process-level state inputs, as handed to [`AppState::new`].
+pub struct ProcessParts {
+    pub server: ServerConfig,
+    pub auth: AuthConfig,
+    pub queries: QueriesConfig,
     /// Configuration file a reload re-reads; `None` means the environment.
     pub config_path: Option<PathBuf>,
+    pub databases: Vec<DbParts>,
+}
+
+/// One database: a generation of its own behind the process-level
+/// authentication and query scripts.
+pub struct NamedDb {
+    generation: RwLock<Arc<Generation>>,
+    /// `false` until this database's schema cache could be loaded at least
+    /// once; its routes report PGRST002/503 while it is false.
+    schema_loaded: AtomicBool,
+    /// Monotonic counter, reported by `/_reload` and logged.
+    generations: AtomicU64,
+}
+
+impl NamedDb {
+    fn new(generation: Generation, schema_loaded: bool) -> Arc<Self> {
+        Arc::new(Self {
+            generation: RwLock::new(Arc::new(generation)),
+            schema_loaded: AtomicBool::new(schema_loaded),
+            generations: AtomicU64::new(u64::from(schema_loaded)),
+        })
+    }
+
+    /// The generation a request runs on. Cloning the `Arc` here is what keeps
+    /// the old generation alive for the whole request across a reload.
+    async fn generation(&self) -> Arc<Generation> {
+        self.generation.read().await.clone()
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.schema_loaded.load(Ordering::Relaxed)
+    }
+
+    async fn set_generation(&self, generation: Generation) -> u64 {
+        *self.generation.write().await = Arc::new(generation);
+        self.schema_loaded.store(true, Ordering::Relaxed);
+        self.generations.fetch_add(1, Ordering::Relaxed) + 1
+    }
 }
 
 pub struct AppState {
-    generation: RwLock<Arc<Generation>>,
-    /// `false` until a schema cache could be loaded at least once; requests
-    /// report PGRST002/503 while it is false, like PostgREST does.
-    schema_loaded: AtomicBool,
+    /// Process-level server values. CORS is attached to the router at
+    /// startup, so it is not reloadable; the same is true for the port.
+    server: Arc<ServerConfig>,
+    /// Every database, keyed by their lowercase prefix.
+    databases: RwLock<HashMap<String, Arc<NamedDb>>>,
     /// Serialises reloads, so two triggers cannot build generations at once.
     reload: tokio::sync::Mutex<()>,
     config_path: Option<PathBuf>,
-    /// Monotonic counter, reported by `/_reload` and logged.
-    generations: AtomicU64,
 }
 
 impl AppState {
     /// Builds a state from already-resolved parts (tests, and the successful
     /// path of [`AppState::start`]).
-    pub fn new(parts: AppParts) -> Arc<Self> {
-        let generation = Generation {
-            auth: Arc::new(JwtAuthenticator::from_config(&parts.config.auth)),
-            config: Arc::new(parts.config),
-            schema: Arc::new(parts.schema),
-            queries: Arc::new(parts.queries),
-            db: parts.database,
-        };
+    pub fn new(parts: ProcessParts) -> Arc<Self> {
+        let auth = Arc::new(JwtAuthenticator::from_config(&parts.auth));
+        let queries = Arc::new(Queries::load(
+            &parts.queries,
+            parts.auth.jwt_secret.as_deref(),
+        ));
+        let server = Arc::new(parts.server);
+        let mut databases = HashMap::new();
+        for db in parts.databases {
+            let name: Arc<str> = Arc::from(db.name.to_ascii_lowercase().as_str());
+            let generation = Generation {
+                name: name.clone(),
+                server: server.clone(),
+                db_config: Arc::new(db.db),
+                auth: auth.clone(),
+                schema: Arc::new(db.schema),
+                queries: queries.clone(),
+                db: db.database,
+            };
+            databases.insert(name.to_string(), NamedDb::new(generation, db.schema_loaded));
+        }
         Arc::new(Self {
-            generation: RwLock::new(Arc::new(generation)),
-            schema_loaded: AtomicBool::new(parts.schema_loaded),
+            server,
+            databases: RwLock::new(databases),
             reload: tokio::sync::Mutex::new(()),
             config_path: parts.config_path,
-            generations: AtomicU64::new(1),
         })
     }
 
-    /// Builds the first generation. When the database cannot be read the server
-    /// still starts (reporting PGRST002) and keeps retrying in the background,
-    /// which is also how a database that comes up later is picked up.
+    /// Builds the first generations. A database that cannot be read still
+    /// gets a fallback generation (serving PGRST002) and keeps retrying in
+    /// the background, which is also how a database that comes up later is
+    /// picked up.
     pub async fn start(config: AppConfig, config_path: Option<PathBuf>) -> Arc<Self> {
-        let queries = Arc::new(Queries::load(&config));
-        match build_generation(config.clone(), queries.clone()).await {
-            Ok(generation) => {
-                tracing::info!(
-                    relations = generation.schema.relations().count(),
-                    routines = generation.schema.routines().count(),
-                    scripts = generation.queries.list().len(),
-                    "schema cache loaded"
-                );
-                Arc::new(Self {
-                    generation: RwLock::new(Arc::new(generation)),
-                    schema_loaded: AtomicBool::new(true),
-                    reload: tokio::sync::Mutex::new(()),
-                    config_path,
-                    generations: AtomicU64::new(1),
-                })
-            }
-            Err(error) => {
-                tracing::error!(
-                    %error,
-                    "could not load the schema cache; serving PGRST002 and retrying in the background"
-                );
-                let state = Arc::new(Self {
-                    generation: RwLock::new(Arc::new(fallback_generation(config, queries))),
-                    schema_loaded: AtomicBool::new(false),
-                    reload: tokio::sync::Mutex::new(()),
-                    config_path,
-                    generations: AtomicU64::new(0),
-                });
-                spawn_schema_retry(state.clone());
-                state
+        crate::error::set_verbose_errors(config.verbose_errors);
+        let auth = Arc::new(JwtAuthenticator::from_config(&config.auth));
+        let queries = Arc::new(Queries::load(
+            &config.queries,
+            config.auth.jwt_secret.as_deref(),
+        ));
+        let server = Arc::new(config.server);
+        let state = Arc::new(Self {
+            server: server.clone(),
+            databases: RwLock::new(HashMap::new()),
+            reload: tokio::sync::Mutex::new(()),
+            config_path,
+        });
+        for named in &config.databases {
+            let name = named.name.clone();
+            let db_config = Arc::new(named.db.clone());
+            match build_database(&db_config).await {
+                Ok((database, schema)) => {
+                    tracing::info!(
+                        db = %name,
+                        relations = schema.relations().count(),
+                        routines = schema.routines().count(),
+                        "schema cache loaded"
+                    );
+                    let generation = Generation {
+                        name: name.clone().into(),
+                        server: server.clone(),
+                        db_config: db_config.clone(),
+                        auth: auth.clone(),
+                        schema: Arc::new(schema),
+                        queries: queries.clone(),
+                        db: database,
+                    };
+                    state
+                        .databases
+                        .write()
+                        .await
+                        .insert(name, NamedDb::new(generation, true));
+                }
+                Err(error) => {
+                    tracing::error!(
+                        db = %name,
+                        %error,
+                        "could not load the schema cache; serving PGRST002 and retrying in the background"
+                    );
+                    let generation = Generation {
+                        name: name.clone().into(),
+                        server: server.clone(),
+                        db_config: db_config.clone(),
+                        auth: auth.clone(),
+                        schema: Arc::new(SchemaCache::new(
+                            named.db.schemas.clone(),
+                            named.db.identifier_case,
+                        )),
+                        queries: queries.clone(),
+                        db: Arc::new(UnavailableDatabase),
+                    };
+                    state
+                        .databases
+                        .write()
+                        .await
+                        .insert(name.clone(), NamedDb::new(generation, false));
+                    spawn_named_retry(state.clone(), name);
+                }
             }
         }
+        state
     }
 
-    /// The generation a request runs on. Cloning the `Arc` here is what keeps
-    /// the old generation alive for the whole request across a reload.
-    pub async fn generation(&self) -> Arc<Generation> {
-        self.generation.read().await.clone()
+    /// The named database for a URL prefix, or `None` for an unknown name.
+    pub async fn database(&self, name: &str) -> Option<Arc<NamedDb>> {
+        self.databases
+            .read()
+            .await
+            .get(&name.to_ascii_lowercase())
+            .cloned()
     }
 
-    pub fn is_loaded(&self) -> bool {
-        self.schema_loaded.load(Ordering::Relaxed)
+    /// The process-level server values (host, port, CORS, tokens).
+    pub fn server(&self) -> &Arc<ServerConfig> {
+        &self.server
     }
 
     /// CORS is attached to the router at startup, so it is not reloadable.
     pub fn cors_origins(&self) -> Vec<String> {
-        self.generation
-            .try_read()
-            .map(|generation| generation.config.server.cors_allowed_origins.clone())
-            .unwrap_or_default()
+        self.server.cors_allowed_origins.clone()
     }
 
-    /// Checks the `X-OREST-Reload-Token` header against `server-reload-token`.
+    /// Checks the `X-OREST-Reload-Token` header against `server.reload-token`.
     /// Without a configured token the endpoint does not exist.
     pub async fn authorize_reload(&self, headers: &HeaderMap) -> Result<(), ApiError> {
-        let generation = self.generation.read().await;
-        let Some(expected) = generation.config.server.reload_token.as_deref() else {
+        let Some(expected) = self.server.reload_token.as_deref() else {
             return Err(ApiError::invalid_resource_path());
         };
         let provided = headers
@@ -168,87 +266,202 @@ impl AppState {
         }
     }
 
-    /// Builds the next generation and swaps it in.
+    /// Builds the next generations and swaps them in, one database at a time.
     ///
-    /// Everything — configuration file, connection pool, schema cache and query
-    /// scripts — is built before the swap. On any failure the new generation is
-    /// dropped and the previous one keeps serving unchanged.
+    /// The configuration file is re-read first; a database whose rebuild fails
+    /// keeps its previous generation and is reported in the `failed` list,
+    /// while every other database moves forward. Databases removed from the
+    /// configuration stop being served immediately.
     pub async fn reload(&self) -> Result<ReloadReport, ApiError> {
         let _serialised = self.reload.lock().await;
         let config = AppConfig::load(self.config_path.as_deref())
             .map_err(|error| ApiError::reload_failed(format!("{error}")))?;
-        let queries = Arc::new(Queries::load(&config));
-        let scripts = queries.list().len();
-        let generation = build_generation(config, queries).await?;
+        crate::error::set_verbose_errors(config.verbose_errors);
+        let auth = Arc::new(JwtAuthenticator::from_config(&config.auth));
+        let queries = Arc::new(Queries::load(
+            &config.queries,
+            config.auth.jwt_secret.as_deref(),
+        ));
+        let server = Arc::new(config.server.clone());
 
+        let mut report = ReloadReport {
+            databases: Vec::new(),
+            failed: Vec::new(),
+        };
+        for named in &config.databases {
+            let db_config = Arc::new(named.db.clone());
+            let built = build_database(&db_config).await;
+            let generation = match built {
+                Ok((database, schema)) => Generation {
+                    name: named.name.clone().into(),
+                    server: server.clone(),
+                    db_config: db_config.clone(),
+                    auth: auth.clone(),
+                    schema: Arc::new(schema),
+                    queries: queries.clone(),
+                    db: database,
+                },
+                Err(error) => {
+                    tracing::error!(db = %named.name, %error, "could not rebuild the database");
+                    report.failed.push(named.name.clone());
+                    continue;
+                }
+            };
+            let relations = generation.schema.relations().count();
+            let routines = generation.schema.routines().count();
+            let known = self.databases.read().await.get(&named.name).cloned();
+            let generation_number = match known {
+                Some(entry) => entry.set_generation(generation).await,
+                None => {
+                    let entry = NamedDb::new(generation, true);
+                    let generation_number = entry.generations.load(Ordering::Relaxed);
+                    self.databases
+                        .write()
+                        .await
+                        .insert(named.name.clone(), entry);
+                    generation_number
+                }
+            };
+            tracing::info!(
+                db = %named.name,
+                generation = generation_number,
+                relations,
+                routines,
+                "reloaded"
+            );
+            report.databases.push(NamedReload {
+                name: named.name.clone(),
+                generation: generation_number,
+                relations,
+                routines,
+            });
+        }
+
+        // Databases removed from the configuration stop being served; the
+        // last generation holding their pool is dropped with the registry.
+        let keep: Vec<String> = config
+            .databases
+            .iter()
+            .map(|named| named.name.clone())
+            .collect();
+        self.databases
+            .write()
+            .await
+            .retain(|name, _| keep.contains(name));
+        Ok(report)
+    }
+
+    /// Rebuilds one database, reading the configuration file first. Used by
+    /// the startup retry loop for a database that was not reachable then.
+    pub async fn reload_database(&self, name: &str) -> Result<NamedReload, ApiError> {
+        // Serialised with `POST /_reload`, so the two paths cannot swap a
+        // generation while the other is still building one.
+        let _serialised = self.reload.lock().await;
+        let config = AppConfig::load(self.config_path.as_deref())
+            .map_err(|error| ApiError::reload_failed(format!("{error}")))?;
+        crate::error::set_verbose_errors(config.verbose_errors);
+        let db = config
+            .databases
+            .iter()
+            .find(|named| named.name == name)
+            .map(|named| named.db.clone())
+            .ok_or_else(ApiError::invalid_resource_path)?;
+        let generation = build_generation(&config, &db, name).await?;
         let relations = generation.schema.relations().count();
         let routines = generation.schema.routines().count();
-        *self.generation.write().await = Arc::new(generation);
-        self.schema_loaded.store(true, Ordering::Relaxed);
-        let generation = self.generations.fetch_add(1, Ordering::Relaxed) + 1;
-        tracing::info!(generation, relations, routines, scripts, "reloaded");
-        Ok(ReloadReport {
-            generation,
+        let entry = self
+            .databases
+            .read()
+            .await
+            .get(name)
+            .cloned()
+            .ok_or_else(ApiError::invalid_resource_path)?;
+        let generation_number = entry.set_generation(generation).await;
+        tracing::info!(
+            db = %name,
+            generation = generation_number,
             relations,
             routines,
-            scripts,
+            "reloaded"
+        );
+        Ok(NamedReload {
+            name: name.to_string(),
+            generation: generation_number,
+            relations,
+            routines,
         })
     }
+}
+
+/// Builds one database's generation from the process configuration and its
+/// own `[db.<name>]` settings. The caller passes the database's URL prefix so
+/// the generation's OpenAPI document keeps its `servers[0].url` (`/{name}`).
+async fn build_generation(
+    config: &AppConfig,
+    db: &crate::config::DbConfig,
+    name: &str,
+) -> Result<Generation, ApiError> {
+    let auth = Arc::new(JwtAuthenticator::from_config(&config.auth));
+    let queries = Arc::new(Queries::load(
+        &config.queries,
+        config.auth.jwt_secret.as_deref(),
+    ));
+    let server = Arc::new(config.server.clone());
+    let db_config = Arc::new(db.clone());
+    let (database, schema) = build_database(&db_config).await?;
+    Ok(Generation {
+        name: Arc::from(name),
+        server,
+        db_config,
+        auth,
+        schema: Arc::new(schema),
+        queries,
+        db: database,
+    })
 }
 
 /// Result of a reload, returned by `POST /_reload`.
 #[derive(Debug, Clone, Serialize)]
 pub struct ReloadReport {
+    /// Per-database reports for the databases that moved forward.
+    pub databases: Vec<NamedReload>,
+    /// Databases whose rebuild failed; they keep serving the previous
+    /// generation.
+    pub failed: Vec<String>,
+}
+
+/// One database's reload result.
+#[derive(Debug, Clone, Serialize)]
+pub struct NamedReload {
+    pub name: String,
     pub generation: u64,
     pub relations: usize,
     pub routines: usize,
-    pub scripts: usize,
 }
 
-async fn build_generation(
-    config: AppConfig,
-    queries: Arc<Queries>,
-) -> Result<Generation, ApiError> {
-    let (db, schema) = build_database(&config).await?;
-    Ok(Generation {
-        auth: Arc::new(JwtAuthenticator::from_config(&config.auth)),
-        config: Arc::new(config),
-        schema: Arc::new(schema),
-        queries,
-        db,
-    })
-}
-
-/// The generation used while the database is unreachable: the configuration and
-/// query scripts are served, the schema cache is empty and every statement
-/// reports PGRST002.
-fn fallback_generation(config: AppConfig, queries: Arc<Queries>) -> Generation {
-    let schema = SchemaCache::new(config.db.schemas.clone(), config.db.identifier_case);
-    Generation {
-        auth: Arc::new(JwtAuthenticator::from_config(&config.auth)),
-        config: Arc::new(config),
-        schema: Arc::new(schema),
-        queries,
-        db: Arc::new(UnavailableDatabase),
-    }
-}
-
-fn spawn_schema_retry(state: Arc<AppState>) {
+/// Keeps rebuilding one database until its schema cache can be loaded. If the
+/// database disappears from the configuration, the loop keeps trying but its
+/// swaps reach a registry entry that is no longer published — log noise only,
+/// nothing is served from it.
+fn spawn_named_retry(state: Arc<AppState>, name: String) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(SCHEMA_RETRY_INTERVAL);
         interval.tick().await;
         loop {
             interval.tick().await;
-            match state.reload().await {
+            match state.reload_database(&name).await {
                 Ok(report) => {
                     tracing::info!(
+                        db = %name,
                         generation = report.generation,
                         relations = report.relations,
                         "schema cache loaded after retrying"
                     );
                     break;
                 }
-                Err(error) => tracing::warn!(%error, "the schema cache still cannot be loaded"),
+                Err(error) => {
+                    tracing::warn!(db = %name, %error, "the schema cache still cannot be loaded")
+                }
             }
         }
     });
@@ -256,10 +469,12 @@ fn spawn_schema_retry(state: Arc<AppState>) {
 
 /// Opens a pool and loads a fresh schema cache.
 #[cfg(feature = "oracle")]
-async fn build_database(config: &AppConfig) -> Result<(Arc<dyn Database>, SchemaCache), ApiError> {
-    let database = Arc::new(crate::db::oracle::OracleDatabase::connect(&config.db)?);
+async fn build_database(
+    db_config: &Arc<DbConfig>,
+) -> Result<(Arc<dyn Database>, SchemaCache), ApiError> {
+    let database = Arc::new(crate::db::oracle::OracleDatabase::connect(db_config)?);
     let schema = database
-        .load_schema(&config.db.schemas, config.db.identifier_case)
+        .load_schema(&db_config.schemas, db_config.identifier_case)
         .await?;
     let database: Arc<dyn Database> = database;
     Ok((database, schema))
@@ -268,10 +483,12 @@ async fn build_database(config: &AppConfig) -> Result<(Arc<dyn Database>, Schema
 /// Without the driver there is nothing to load: the server stays usable offline
 /// with an empty cache, and every statement reports PGRST002.
 #[cfg(not(feature = "oracle"))]
-async fn build_database(config: &AppConfig) -> Result<(Arc<dyn Database>, SchemaCache), ApiError> {
+async fn build_database(
+    db_config: &Arc<DbConfig>,
+) -> Result<(Arc<dyn Database>, SchemaCache), ApiError> {
     Ok((
         Arc::new(UnavailableDatabase),
-        SchemaCache::new(config.db.schemas.clone(), config.db.identifier_case),
+        SchemaCache::new(db_config.schemas.clone(), db_config.identifier_case),
     ))
 }
 
@@ -292,24 +509,126 @@ fn secret_eq(left: &str, right: &str) -> bool {
 pub fn router(state: Arc<AppState>) -> Router {
     let origins = state.cors_origins();
     Router::new()
-        .route("/", get(root).head(root))
-        .route("/rpc/{name}", get(rpc).post(rpc))
         .route("/_reload", any(reload))
-        .route("/_QUERIES/{location}/{name}", any(query_script))
-        .route(
-            "/{table}",
-            get(table_read)
-                .head(table_read)
-                .post(mutation)
-                .patch(mutation)
-                .put(mutation)
-                .delete(mutation)
-                .options(options),
-        )
+        // `/{db}` alone is the database's OpenAPI document; everything deeper
+        // dispatches into the shared handlers of that database.
+        .route("/{db}", get(db_root).head(db_root))
+        .route("/{db}/{*rest}", any(prefixed))
         .fallback(not_found)
         .layer(tower_http::trace::TraceLayer::new_for_http())
         .layer(cors(&origins))
         .with_state(state)
+}
+
+/// Refuses a method that `disabled-methods` takes away from this generation.
+/// `OPTIONS` always passes — it only serves CORS preflights and `Allow`.
+fn check_disabled(generation: &Generation, method: &Method, path: &str) -> Result<(), ApiError> {
+    if matches!(*method, Method::OPTIONS) {
+        return Ok(());
+    }
+    if generation.db_config.disables_method(method.as_str()) {
+        return Err(ApiError::unsupported_method(&format!("{method} {path}")));
+    }
+    Ok(())
+}
+
+/// The `db-pre-request` statement of a database, or `None` when unset.
+fn pre_request_for(db_config: &DbConfig) -> Result<Option<sql::SqlQuery>, ApiError> {
+    db_config
+        .pre_request
+        .as_deref()
+        .map(crate::db::session::pre_request)
+        .transpose()
+}
+
+/// `ANY /{db}/{*rest}`: dispatches into the shared handlers of one database.
+async fn prefixed(
+    State(state): State<Arc<AppState>>,
+    Path((db, rest)): Path<(String, String)>,
+    RawQuery(raw_query): RawQuery,
+    headers: HeaderMap,
+    method: Method,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let Some(named) = state.database(&db).await else {
+        return Err(ApiError::invalid_resource_path());
+    };
+    if !named.is_loaded() {
+        return Err(ApiError::schema_cache_unavailable());
+    }
+    let generation = named.generation().await;
+
+    // `disabled-methods` is fail-close: the method is refused before any
+    // dispatch, so neither the table path, `/rpc`, `/_QUERIES` nor the
+    // OpenAPI document can be reached through it. `OPTIONS` always passes —
+    // it only serves CORS preflights and `Allow`.
+    check_disabled(&generation, &method, &format!("/{db}/{rest}"))?;
+
+    let segments: Vec<&str> = rest.split('/').filter(|part| !part.is_empty()).collect();
+    match segments.as_slice() {
+        // A trailing slash is the same document as `/{db}` alone, with the
+        // same method rules (GET/HEAD only).
+        [] => {
+            if !matches!(method, Method::GET | Method::HEAD) {
+                return Err(ApiError::unsupported_method(&format!("{method} /{db}/")));
+            }
+            root_on(&generation, raw_query, headers).await
+        }
+        [table] => match method {
+            Method::GET | Method::HEAD => {
+                table_read_on(generation, (*table).to_string(), raw_query, headers, method).await
+            }
+            Method::POST | Method::PATCH | Method::PUT | Method::DELETE => {
+                mutation_on(
+                    generation,
+                    (*table).to_string(),
+                    raw_query,
+                    headers,
+                    method,
+                    body,
+                )
+                .await
+            }
+            // `OPTIONS` never reaches here: the CORS layer answers every
+            // OPTIONS request (preflight or not) before the router runs.
+            _ => Err(ApiError::unsupported_method(&format!(
+                "{method} /{db}/{table}"
+            ))),
+        },
+        ["rpc", name] => {
+            if !matches!(method, Method::GET | Method::HEAD | Method::POST) {
+                return Err(ApiError::unsupported_method(&format!(
+                    "{method} /{db}/rpc/{name}"
+                )));
+            }
+            rpc_on(
+                generation,
+                (*name).to_string(),
+                raw_query,
+                headers,
+                method,
+                body,
+            )
+            .await
+        }
+        ["_QUERIES", location, name] => {
+            if !matches!(method, Method::GET | Method::HEAD) {
+                return Err(ApiError::unsupported_method(&format!(
+                    "{method} /{db}/_QUERIES/{location}/{name}"
+                )));
+            }
+            query_script_on(
+                generation,
+                (*location).to_string(),
+                (*name).to_string(),
+                raw_query,
+                headers,
+                method,
+            )
+            .await
+        }
+        _ => Err(ApiError::invalid_resource_path()),
+    }
 }
 
 /// PostgREST allows every origin by default; `server-cors-allowed-origins`
@@ -330,35 +649,52 @@ fn cors(allowed_origins: &[String]) -> tower_http::cors::CorsLayer {
         .allow_headers(Any)
 }
 
-/// `GET /`: the OpenAPI document.
+/// `GET /{db}`: the database's OpenAPI document.
 ///
 /// The document is generated from the schema cache, which is already filtered
 /// by privileges, so the endpoint authenticates like every other one: with
 /// anonymous access disabled a request without a token is a 401 (PGRST302)
 /// instead of a schema listing.
-async fn root(
+async fn db_root(
     State(state): State<Arc<AppState>>,
+    Path(db): Path<String>,
     RawQuery(raw_query): RawQuery,
     headers: HeaderMap,
+    method: Method,
 ) -> Result<Response, ApiError> {
-    if !state.is_loaded() {
+    let Some(named) = state.database(&db).await else {
+        return Err(ApiError::invalid_resource_path());
+    };
+    if !named.is_loaded() {
         return Err(ApiError::schema_cache_unavailable());
     }
-    let generation = state.generation().await;
+    let generation = named.generation().await;
+    check_disabled(&generation, &method, &format!("/{db}"))?;
+    root_on(&generation, raw_query, headers).await
+}
+
+/// The OpenAPI document of one generation.
+async fn root_on(
+    generation: &Arc<Generation>,
+    raw_query: Option<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     let pairs = parse_query(raw_query.as_deref());
     let access_token = pairs
         .iter()
         .find(|(key, _)| key == "access_token")
         .and_then(|(_, value)| value.clone());
-    authenticate(&generation, &headers, access_token.as_deref())?;
+    authenticate(generation, &headers, access_token.as_deref())?;
 
-    if matches!(generation.config.server.openapi_mode, OpenApiMode::Disabled) {
+    if matches!(generation.server.openapi_mode, OpenApiMode::Disabled) {
         return Err(ApiError::openapi_disabled());
     }
     let document = crate::openapi::document(
         generation.schema.as_ref(),
         generation.queries.as_ref(),
         env!("CARGO_PKG_VERSION"),
+        &format!("/{}", generation.name),
+        &generation.db_config,
     );
 
     let body = serde_json::to_vec(&document).unwrap_or_default();
@@ -370,17 +706,14 @@ async fn root(
     Ok(response)
 }
 
-async fn table_read(
-    State(state): State<Arc<AppState>>,
-    Path(table): Path<String>,
-    RawQuery(raw_query): RawQuery,
+/// The read path on one database generation.
+async fn table_read_on(
+    generation: Arc<Generation>,
+    table: String,
+    raw_query: Option<String>,
     headers: HeaderMap,
     method: Method,
 ) -> Result<Response, ApiError> {
-    if !state.is_loaded() {
-        return Err(ApiError::schema_cache_unavailable());
-    }
-    let generation = state.generation().await;
     let pairs = parse_query(raw_query.as_deref());
     let access_token = pairs
         .iter()
@@ -416,16 +749,17 @@ async fn table_read(
             range,
             preferences.count,
             media.nulls_stripped(),
-            generation.config.db.max_rows,
+            generation.db_config.max_rows,
         )?;
         let schema_name = plan.schema.clone();
         (plan, schema_name)
     };
 
     let query = sql::build_read(&plan)?;
+    let pre_request = pre_request_for(&generation.db_config)?;
     let role = auth.role.clone();
     let claims = JwtAuthenticator::claims_json(&auth);
-    let jwt_context = generation.config.db.jwt_context;
+    let jwt_context = generation.db_config.jwt_context;
     let job: DbJob = Box::new(move |session: &mut dyn DbSession| {
         session.set_role(role.as_deref())?;
         session.set_current_schema(&schema_name)?;
@@ -433,6 +767,9 @@ async fn table_read(
             session.set_context("request.jwt.claims", &claims)?;
         }
         session.begin()?;
+        if let Some(pre_request) = &pre_request {
+            session.execute(pre_request)?;
+        }
         let outcome = session.fetch(&query)?;
         session.commit()?;
         Ok(outcome)
@@ -447,24 +784,15 @@ async fn table_read(
 /// Arguments come from the query string and, for `POST`, from a JSON body;
 /// a non-JSON body is bound to the single input parameter, which is how
 /// PostgREST treats `text/plain` and `application/octet-stream` payloads.
-async fn rpc(
-    State(state): State<Arc<AppState>>,
-    Path(name): Path<String>,
-    RawQuery(raw_query): RawQuery,
+/// The RPC path on one database generation.
+async fn rpc_on(
+    generation: Arc<Generation>,
+    name: String,
+    raw_query: Option<String>,
     headers: HeaderMap,
     method: Method,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    if !state.is_loaded() {
-        return Err(ApiError::schema_cache_unavailable());
-    }
-    if !matches!(method, Method::GET | Method::HEAD | Method::POST) {
-        return Err(ApiError::unsupported_method(&format!(
-            "{method} /rpc/{name}"
-        )));
-    }
-    let generation = state.generation().await;
-
     let preferences = preferences(&headers);
     preferences.validate()?;
     let accept = header_value(&headers, header::ACCEPT);
@@ -484,11 +812,12 @@ async fn rpc(
         .routine(&profile, &name)
         .ok_or_else(|| ApiError::no_rpc(&profile, &name))?
         .clone();
-    let call = sql::rpc::build(&routine, &arguments)?;
+    let call = sql::rpc::build(&routine, &arguments, generation.schema.legacy())?;
 
     let role = auth.role.clone();
     let claims = JwtAuthenticator::claims_json(&auth);
-    let jwt_context = generation.config.db.jwt_context;
+    let jwt_context = generation.db_config.jwt_context;
+    let pre_request = pre_request_for(&generation.db_config)?;
     let schema_name = routine.schema.clone();
     let is_call = matches!(call, sql::rpc::RpcCall::Call(_));
     let wrapped = matches!(&call, sql::rpc::RpcCall::Query { wrapped: true, .. })
@@ -501,6 +830,9 @@ async fn rpc(
             session.set_context("request.jwt.claims", &claims)?;
         }
         session.begin()?;
+        if let Some(pre_request) = &pre_request {
+            session.execute(pre_request)?;
+        }
         let outcome = match call {
             sql::rpc::RpcCall::Query { query, .. } => session.fetch(&query)?,
             sql::rpc::RpcCall::Call(query) => {
@@ -611,8 +943,12 @@ fn rpc_arguments(
                     }
                 }
             }
+            // A JSON scalar (`"text"`, `42`, `true`, `[...]`) is still JSON:
+            // bind its parsed value, not its raw text, so a string does not
+            // arrive with the surrounding quotes.
+            Ok(scalar) => arguments.push((String::new(), BindValue::from_json(&scalar))),
             // A plain text/octet-stream body is the single unnamed argument.
-            _ => arguments.push((
+            Err(_) => arguments.push((
                 String::new(),
                 BindValue::Text(String::from_utf8_lossy(body).into_owned()),
             )),
@@ -628,18 +964,15 @@ fn rpc_arguments(
 /// path, `Prefer: tx=rollback` rolls the transaction back instead of
 /// committing, and `Prefer: max-affected` fails the request (PGRST124) before
 /// the commit.
-async fn mutation(
-    State(state): State<Arc<AppState>>,
-    Path(table): Path<String>,
-    RawQuery(raw_query): RawQuery,
+/// The write path on one database generation.
+async fn mutation_on(
+    generation: Arc<Generation>,
+    table: String,
+    raw_query: Option<String>,
     headers: HeaderMap,
     method: Method,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    if !state.is_loaded() {
-        return Err(ApiError::schema_cache_unavailable());
-    }
-    let generation = state.generation().await;
     let pairs = parse_query(raw_query.as_deref());
     let access_token = pairs
         .iter()
@@ -713,7 +1046,12 @@ async fn mutation(
             }
         };
         let location = if matches!(plan.kind, MutationKind::Insert | MutationKind::Upsert) {
-            location_header(&table, &plan.primary_key, plan.rows.first())
+            location_header(
+                &generation.name,
+                &table,
+                &plan.primary_key,
+                plan.rows.first(),
+            )
         } else {
             None
         };
@@ -728,7 +1066,8 @@ async fn mutation(
     let count = preferences.count;
     let role = auth.role.clone();
     let claims = JwtAuthenticator::claims_json(&auth);
-    let jwt_context = generation.config.db.jwt_context;
+    let jwt_context = generation.db_config.jwt_context;
+    let pre_request = pre_request_for(&generation.db_config)?;
     let schema_name = plan.schema.clone();
 
     let job: DbJob = Box::new(move |session: &mut dyn DbSession| {
@@ -738,6 +1077,9 @@ async fn mutation(
             session.set_context("request.jwt.claims", &claims)?;
         }
         session.begin()?;
+        if let Some(pre_request) = &pre_request {
+            session.execute(pre_request)?;
+        }
 
         let mut outcome = QueryOutcome::default();
         match plan.kind {
@@ -941,9 +1283,15 @@ const LOCATION_ESCAPE: &AsciiSet = &CONTROLS
     .add(b'+')
     .add(b'%');
 
-/// `Location: /todos?id=eq.1` for the first created row, when its primary key
-/// values came from the payload.
-fn location_header(table: &str, primary_key: &[String], row: Option<&InsertRow>) -> Option<String> {
+/// `Location: /<db>/todos?id=eq.1` for the first created row, when its primary
+/// key values came from the payload. Every database is addressed through its
+/// prefix, so the header carries it too.
+fn location_header(
+    db: &str,
+    table: &str,
+    primary_key: &[String],
+    row: Option<&InsertRow>,
+) -> Option<String> {
     let key = row?.key.as_ref()?;
     if key.len() != primary_key.len() {
         return None;
@@ -962,7 +1310,7 @@ fn location_header(table: &str, primary_key: &[String], row: Option<&InsertRow>)
             utf8_percent_encode(&format!("eq.{rendered}"), LOCATION_ESCAPE)
         ));
     }
-    Some(format!("/{table}?{}", parts.join("&")))
+    Some(format!("/{db}/{table}?{}", parts.join("&")))
 }
 
 fn parse_body(body: &Bytes) -> Result<serde_json::Value, ApiError> {
@@ -972,16 +1320,18 @@ fn parse_body(body: &Bytes) -> Result<serde_json::Value, ApiError> {
     serde_json::from_slice(body).map_err(|_| ApiError::invalid_body("Empty or invalid json"))
 }
 
-/// `GET /_QUERIES/{location}/{name}`: runs a user-defined read script.
+/// `GET /{db}/_QUERIES/{location}/{name}`: runs a user-defined read script on
+/// that database.
 ///
 /// The script runs on the same session setup as the table routes — role,
 /// current schema and (optionally) the JWT claims — so VPD/RLS and database
 /// grants still bound what it can see. `queries-scripts` is enforced by
 /// [`Queries::resolve`] before the file is even opened.
-async fn query_script(
-    State(state): State<Arc<AppState>>,
-    Path((location, name)): Path<(String, String)>,
-    RawQuery(raw_query): RawQuery,
+async fn query_script_on(
+    generation: Arc<Generation>,
+    location: String,
+    name: String,
+    raw_query: Option<String>,
     headers: HeaderMap,
     method: Method,
 ) -> Result<Response, ApiError> {
@@ -990,7 +1340,6 @@ async fn query_script(
             "{method} /_QUERIES/{location}/{name}"
         )));
     }
-    let generation = state.generation().await;
     let pairs = parse_query(raw_query.as_deref());
     let access_token = pairs
         .iter()
@@ -999,11 +1348,16 @@ async fn query_script(
     let auth = authenticate(&generation, &headers, access_token.as_deref())?;
     let profile = schema_profile(&generation, &headers)?;
     let script = generation.queries.resolve(&location, &name)?;
-    let query = script.render(&pairs, generation.config.db.max_rows)?;
+    let query = script.render(
+        &pairs,
+        generation.db_config.max_rows,
+        generation.schema.legacy(),
+    )?;
 
     let role = auth.role.clone();
     let claims = JwtAuthenticator::claims_json(&auth);
-    let jwt_context = generation.config.db.jwt_context;
+    let jwt_context = generation.db_config.jwt_context;
+    let pre_request = pre_request_for(&generation.db_config)?;
     let job: DbJob = Box::new(move |session: &mut dyn DbSession| {
         session.set_role(role.as_deref())?;
         session.set_current_schema(&profile)?;
@@ -1011,6 +1365,9 @@ async fn query_script(
             session.set_context("request.jwt.claims", &claims)?;
         }
         session.begin()?;
+        if let Some(pre_request) = &pre_request {
+            session.execute(pre_request)?;
+        }
         let outcome = session.fetch(&query)?;
         session.commit()?;
         Ok(outcome)
@@ -1058,10 +1415,12 @@ async fn reload(
     headers: HeaderMap,
     method: Method,
 ) -> Result<Response, ApiError> {
+    // Auth before the method check: an unconfigured token answers 404 for every
+    // method, so the endpoint's existence is not revealed to anonymous callers.
+    state.authorize_reload(&headers).await?;
     if method != Method::POST {
         return Err(ApiError::unsupported_method(&format!("{method} /_reload")));
     }
-    state.authorize_reload(&headers).await?;
     let report = state.reload().await?;
     let body = serde_json::to_vec(&report).unwrap_or_default();
     let mut response = Response::new(Body::from(body));
@@ -1072,14 +1431,6 @@ async fn reload(
     Ok(response)
 }
 
-async fn options() -> Result<Response, ApiError> {
-    let mut response = StatusCode::NO_CONTENT.into_response();
-    response.headers_mut().insert(
-        header::ALLOW,
-        HeaderValue::from_static("GET, HEAD, POST, PATCH, PUT, DELETE, OPTIONS"),
-    );
-    Ok(response)
-}
 async fn not_found() -> ApiError {
     ApiError::invalid_resource_path()
 }
@@ -1167,7 +1518,7 @@ fn preferences(headers: &HeaderMap) -> Preferences {
 fn schema_profile(generation: &Generation, headers: &HeaderMap) -> Result<String, ApiError> {
     let requested = header_value(headers, "accept-profile")
         .or_else(|| header_value(headers, "content-profile"));
-    let exposed = &generation.config.db.schemas;
+    let exposed = &generation.db_config.schemas;
     let default = exposed
         .first()
         .cloned()
@@ -1202,7 +1553,7 @@ fn authenticate(
     let token = JwtAuthenticator::token_from(headers, access_token);
     generation
         .auth
-        .authenticate(token.as_deref(), generation.config.db.anon_role.as_deref())
+        .authenticate(token.as_deref(), generation.db_config.anon_role.as_deref())
 }
 
 fn header_value(

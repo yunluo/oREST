@@ -91,8 +91,9 @@ impl JwtAuthenticator {
 
         let mut validation = Validation::new(Algorithm::HS256);
         validation.validate_exp = true;
-        // Like PostgREST, tokens without `exp` are accepted; the claim is only
-        // validated when it is present.
+        validation.validate_nbf = true;
+        // Like PostgREST, tokens without `exp`/`nbf` are accepted; the claims
+        // are only validated when present.
         validation.required_spec_claims.clear();
         if let Some(audience) = &self.audience {
             validation.set_audience(&[audience]);
@@ -111,13 +112,67 @@ impl JwtAuthenticator {
             .map_err(|error| decode_error(error.kind()))?;
 
         let claims = decoded.claims;
-        let role = claims
-            .get(&self.role_claim_key)
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| anon_role.map(str::to_string));
+        // jsonwebtoken does not validate `iat`; PostgREST rejects a token
+        // issued in the future with a 30 second clock skew allowance.
+        if let Some(issued_at) = claims.get("iat").and_then(Value::as_i64) {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs() as i64)
+                .unwrap_or(0);
+            if issued_at > now + 30 {
+                return Err(ApiError::jwt(
+                    "PGRST303",
+                    "JWT not yet valid",
+                    StatusCode::UNAUTHORIZED,
+                )
+                .with_www_authenticate(invalid_token_header("JWT not yet valid")));
+            }
+        }
 
-        Ok(AuthContext { role, claims })
+        let role = self
+            .role_claim(&claims)
+            .or_else(|| anon_role.map(str::to_string))
+            .ok_or_else(|| {
+                // PostgREST returns PGRST302 when neither the role claim nor
+                // `db-anon-role` yields a role: the token is valid, but no
+                // database role can be assumed.
+                ApiError::jwt(
+                    "PGRST302",
+                    "Anonymous access is disabled",
+                    StatusCode::UNAUTHORIZED,
+                )
+                .with_www_authenticate("Bearer")
+            })?;
+
+        Ok(AuthContext {
+            role: Some(role),
+            claims,
+        })
+    }
+
+    /// Reads the configured role claim. PostgREST's `jwt-role-claim-key` is a
+    /// JSPath expression (`.role`, `.app_metadata.role`); a plain claim name
+    /// works as well. Non-string values are rendered as JSON text, matching
+    /// PostgREST's `unquoted` helper.
+    fn role_claim(&self, claims: &Value) -> Option<String> {
+        let segments: Vec<&str> = self
+            .role_claim_key
+            .split('.')
+            .map(str::trim)
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        if segments.is_empty() {
+            return None;
+        }
+        let mut current = claims;
+        for segment in segments {
+            current = current.get(segment)?;
+        }
+        match current {
+            Value::String(text) => Some(text.clone()),
+            Value::Null => None,
+            other => Some(other.to_string()),
+        }
     }
 
     /// Claims rendered as a JSON object for `request.jwt.claims`.
@@ -206,6 +261,45 @@ mod tests {
         let token = token("secret", json!({"sub": "1"}));
         let context = auth.authenticate(Some(&token), Some("anon")).unwrap();
         assert_eq!(context.role.as_deref(), Some("anon"));
+    }
+
+    #[test]
+    fn a_token_without_a_role_and_no_anon_role_is_rejected() {
+        // A validly signed token that carries no role must not silently run as
+        // the connecting user when anonymous access is disabled.
+        let auth = JwtAuthenticator::new(Some("secret".into()), None, "role".into());
+        let token = token("secret", json!({"sub": "1"}));
+        let error = auth.authenticate(Some(&token), None).unwrap_err();
+        assert_eq!(error.code, "PGRST302");
+        assert_eq!(error.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn a_future_nbf_claim_is_rejected() {
+        let auth = JwtAuthenticator::new(Some("secret".into()), None, "role".into());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let token = token("secret", json!({"role": "admin", "nbf": now + 3600}));
+        let error = auth.authenticate(Some(&token), Some("anon")).unwrap_err();
+        assert_eq!(error.code, "PGRST303");
+    }
+
+    #[test]
+    fn dotted_role_claim_paths_are_supported() {
+        let auth = JwtAuthenticator::new(Some("secret".into()), None, ".app_metadata.role".into());
+        let nested = self::token(
+            "secret",
+            json!({"app_metadata": {"role": "admin"}, "role": "anon"}),
+        );
+        let context = auth.authenticate(Some(&nested), Some("anon")).unwrap();
+        assert_eq!(context.role.as_deref(), Some("admin"));
+
+        let auth = JwtAuthenticator::new(Some("secret".into()), None, ".role".into());
+        let flat = self::token("secret", json!({"role": "admin"}));
+        let context = auth.authenticate(Some(&flat), Some("anon")).unwrap();
+        assert_eq!(context.role.as_deref(), Some("admin"));
     }
 
     #[test]

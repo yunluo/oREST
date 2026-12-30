@@ -8,10 +8,28 @@
 //! PostgreSQL SQLSTATE.
 
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
+
+/// `verbose-errors` is process-level configuration, so the renderer reads it
+/// from a global set at startup and refreshed on every reload. Defaults to
+/// verbose, matching `AppConfig::default()` and PostgREST's default.
+static VERBOSE_ERRORS: AtomicBool = AtomicBool::new(true);
+
+pub fn set_verbose_errors(verbose: bool) {
+    VERBOSE_ERRORS.store(verbose, Ordering::Relaxed);
+}
+
+pub fn verbose_errors() -> Verbosity {
+    if VERBOSE_ERRORS.load(Ordering::Relaxed) {
+        Verbosity::Verbose
+    } else {
+        Verbosity::Minimal
+    }
+}
 
 /// `details`/`hint` are only rendered in verbose mode, which is the default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -395,7 +413,7 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        self.render(Verbosity::Verbose)
+        self.render(verbose_errors())
     }
 }
 

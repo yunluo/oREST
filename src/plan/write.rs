@@ -141,10 +141,16 @@ pub fn build_upsert(
     }
     // `MERGE` uses one column list for the whole batch, so a batch whose rows
     // omit different columns cannot be expressed without turning the omitted
-    // values into `NULL` - which would silently ignore `missing=default`.
+    // values into `NULL` - which would silently ignore `missing=default`. The
+    // column order inside each JSON object does not matter: `build_merge`
+    // looks every column up by name per row.
     if options.missing == Missing::ApplyDefaults && rows.len() > 1 {
         let reference = rows[0].columns.clone();
-        if let Some(row) = rows.iter().find(|row| row.columns != reference) {
+        let same_columns = |columns: &[String]| {
+            columns.len() == reference.len()
+                && columns.iter().all(|column| reference.contains(column))
+        };
+        if let Some(row) = rows.iter().find(|row| !same_columns(&row.columns)) {
             return Err(ApiError::invalid_body(format!(
                 "all rows of an upsert must have the same columns, but one row has [{}] and another [{}]; use Prefer: missing=null to fill the missing columns",
                 reference.join(", "),
@@ -227,10 +233,13 @@ pub fn build_delete(
     })
 }
 
+/// Columns a `POST {}` lists with `DEFAULT`. Virtual columns cannot be
+/// inserted into at all (ORA-54013), so they stay out of the list.
 fn table_columns(relation: &Relation) -> Vec<String> {
     relation
         .columns
         .iter()
+        .filter(|column| !column.virtual_column)
         .map(|column| column.name.clone())
         .collect()
 }
@@ -382,6 +391,7 @@ mod tests {
             type_name: "VARCHAR2".to_string(),
             nullable: true,
             position: 1,
+            virtual_column: false,
         }
     }
 
@@ -543,6 +553,23 @@ mod tests {
         // `NULL` would silently break `missing=default`.
         assert_eq!(err.code, "PGRST102");
 
+        // The same column set in a different key order is still one MERGE
+        // shape, because `build_merge` resolves columns by name per row.
+        let plan = build_upsert(
+            &cache,
+            relation,
+            &params(""),
+            &body(r#"[{"id":1,"title":"a"},{"title":"b","id":2}]"#),
+            UpsertOptions {
+                missing: Missing::ApplyDefaults,
+                resolution: Resolution::MergeDuplicates,
+                on_conflict: None,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(plan.rows[1].columns, vec!["TITLE", "ID"]);
+
         // `missing=null` pads the row instead, so the batch is expressible.
         let plan = build_upsert(
             &cache,
@@ -576,6 +603,33 @@ mod tests {
         .unwrap();
         assert_eq!(plan.rows[0].columns, Vec::<String>::new());
         assert_eq!(plan.table_columns, vec!["ID", "TITLE"]);
+    }
+
+    #[test]
+    fn virtual_columns_are_not_part_of_the_default_insert_list() {
+        let mut cache = cache();
+        let mut virtual_column = column("FULL_TITLE");
+        virtual_column.virtual_column = true;
+        cache.insert_relation(Relation {
+            schema: "API".into(),
+            name: "TODOS".into(),
+            kind: RelationKind::Table,
+            columns: vec![column("ID"), column("TITLE"), virtual_column],
+            primary_key: vec!["ID".into()],
+        });
+        let relation = cache.relation("API", "todos").unwrap();
+        let plan = build_insert(
+            &cache,
+            relation,
+            &params(""),
+            &body("{}"),
+            Missing::ApplyDefaults,
+            false,
+        )
+        .unwrap();
+        assert_eq!(plan.table_columns, vec!["ID", "TITLE"]);
+        // The virtual column is still readable.
+        assert_eq!(relation.columns.len(), 3);
     }
 
     #[test]

@@ -69,6 +69,10 @@ pub struct Column {
     pub type_name: String,
     pub nullable: bool,
     pub position: u32,
+    /// `ALL_TAB_COLS.VIRTUAL_COLUMN = 'YES'`. Virtual columns are readable but
+    /// cannot be written (Oracle raises ORA-54013), so `POST {}` must leave
+    /// them out of its `DEFAULT` column list.
+    pub virtual_column: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +162,9 @@ pub struct SchemaCache {
     routines_ci: HashMap<(String, String), Vec<(String, String)>>,
     pub exposed_schemas: Vec<String>,
     pub identifier_case: IdentifierCase,
+    /// Server version `(major, minor)` from the dictionary probe. `None` means
+    /// it could not be determined, which is treated as a modern server.
+    version: Option<(u32, u32)>,
 }
 
 impl SchemaCache {
@@ -167,6 +174,21 @@ impl SchemaCache {
             identifier_case,
             ..Default::default()
         }
+    }
+
+    pub fn set_version(&mut self, version: Option<(u32, u32)>) {
+        self.version = version;
+    }
+
+    pub fn version(&self) -> Option<(u32, u32)> {
+        self.version
+    }
+
+    /// `JSON_OBJECT`/`JSON_ARRAYAGG`/`OFFSET`/`FETCH` need 12.1/12.2; anything
+    /// older gets the hand-rolled SQL dialect. An unknown version is assumed
+    /// modern, which is today's behaviour.
+    pub fn legacy(&self) -> bool {
+        self.version.is_some_and(|version| version < (12, 2))
     }
 
     pub fn insert_relation(&mut self, relation: Relation) {
@@ -312,6 +334,7 @@ mod tests {
                 type_name: "NUMBER".to_string(),
                 nullable: false,
                 position: 1,
+                virtual_column: false,
             }],
             primary_key: vec!["ID".to_string()],
         }

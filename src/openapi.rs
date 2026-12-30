@@ -9,10 +9,17 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::config::DbConfig;
 use crate::queries::{Queries, ScriptInfo};
 use crate::schema::{Column, ColumnType, Relation, Routine, SchemaCache};
 
-pub fn document(cache: &SchemaCache, queries: &Queries, version: &str) -> Value {
+pub fn document(
+    cache: &SchemaCache,
+    queries: &Queries,
+    version: &str,
+    server_url: &str,
+    db_config: &DbConfig,
+) -> Value {
     let mut paths = Map::new();
     let mut schemas = Map::new();
 
@@ -38,6 +45,25 @@ pub fn document(cache: &SchemaCache, queries: &Queries, version: &str) -> Value 
         paths.insert(script_path(&script), script_document(&script));
     }
 
+    // The document describes what the database actually serves, so the
+    // disabled methods are dropped from every path; a path left without any
+    // operation disappears entirely (OpenAPI requires at least one).
+    let operations = ["get", "head", "post", "patch", "put", "delete"];
+    for (_, item) in paths.iter_mut() {
+        let Some(operations_map) = item.as_object_mut() else {
+            continue;
+        };
+        for operation in operations {
+            if db_config.disables_method(&operation.to_ascii_uppercase()) {
+                operations_map.remove(operation);
+            }
+        }
+    }
+    paths.retain(|_, item| {
+        item.as_object()
+            .is_none_or(|operations| !operations.is_empty())
+    });
+
     json!({
         "openapi": "3.1.0",
         "info": {
@@ -45,7 +71,7 @@ pub fn document(cache: &SchemaCache, queries: &Queries, version: &str) -> Value 
             "version": version,
             "description": "A PostgREST-compatible API server for Oracle Database",
         },
-        "servers": [{"url": "/"}],
+        "servers": [{"url": server_url}],
         "paths": paths,
         "components": {
             "schemas": schemas,
@@ -246,8 +272,12 @@ fn common_parameters() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::IdentifierCase;
+    use crate::config::{DbConfig, IdentifierCase};
     use crate::schema::{ParamMode, RelationKind, RoutineParam};
+
+    fn document_of(db_config: &DbConfig) -> Value {
+        document(&cache(), &Queries::disabled(), "0.1.0", "/main", db_config)
+    }
 
     fn cache() -> SchemaCache {
         let mut cache = SchemaCache::new(vec!["API".into()], IdentifierCase::Preserve);
@@ -262,6 +292,7 @@ mod tests {
                     type_name: "NUMBER".into(),
                     nullable: false,
                     position: 1,
+                    virtual_column: false,
                 },
                 Column {
                     name: "DONE_AT".into(),
@@ -269,6 +300,7 @@ mod tests {
                     type_name: "TIMESTAMP".into(),
                     nullable: true,
                     position: 2,
+                    virtual_column: false,
                 },
             ],
             primary_key: vec!["ID".into()],
@@ -291,7 +323,7 @@ mod tests {
 
     #[test]
     fn describes_tables_and_routines() {
-        let document = document(&cache(), &Queries::disabled(), "0.1.0");
+        let document = document_of(&DbConfig::default());
         assert_eq!(document["openapi"], "3.1.0");
         assert_eq!(document["info"]["version"], "0.1.0");
         assert!(document["paths"]["/TODOS"]["get"].is_object());
@@ -302,8 +334,24 @@ mod tests {
     }
 
     #[test]
+    fn disabled_methods_disappear_from_the_document() {
+        let mut db_config = DbConfig::default();
+        db_config.disabled_methods = vec!["DELETE".to_string()];
+        let document = document_of(&db_config);
+        assert!(document["paths"]["/TODOS"]["delete"].is_null());
+        assert!(document["paths"]["/TODOS"]["get"].is_object());
+        assert!(document["paths"]["/TODOS"]["post"].is_object());
+
+        // Disabling every operation of a path removes the path itself.
+        let mut db_config = DbConfig::default();
+        db_config.disabled_methods = vec!["GET".to_string(), "POST".to_string()];
+        let document = document_of(&db_config);
+        assert!(document["paths"].get("/rpc/ADD_ONE").is_none());
+    }
+
+    #[test]
     fn schemas_follow_oracle_types() {
-        let document = document(&cache(), &Queries::disabled(), "0.1.0");
+        let document = document_of(&DbConfig::default());
         let schema = &document["components"]["schemas"]["TODOS"];
         assert_eq!(schema["properties"]["ID"]["type"], "integer");
         assert_eq!(schema["properties"]["DONE_AT"]["format"], "date-time");
@@ -313,7 +361,7 @@ mod tests {
 
     #[test]
     fn common_parameters_are_shared() {
-        let document = document(&cache(), &Queries::disabled(), "0.1.0");
+        let document = document_of(&DbConfig::default());
         let parameters = &document["components"]["parameters"];
         assert_eq!(parameters["limit"]["schema"]["type"], "integer");
         assert_eq!(parameters["prefer"]["in"], "header");

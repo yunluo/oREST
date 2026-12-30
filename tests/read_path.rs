@@ -11,14 +11,13 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
-use orest::config::{AppConfig, IdentifierCase};
+use orest::config::{AuthConfig, DbConfig, IdentifierCase, QueriesConfig, ServerConfig};
 use orest::db::{Database, DbJob, DbSession, QueryOutcome};
 use orest::error::ApiError;
-use orest::queries::Queries;
 use orest::schema::{
     Cardinality, Column, ColumnType, Relation, RelationKind, Relationship, SchemaCache,
 };
-use orest::server::{AppParts, AppState, router};
+use orest::server::{AppState, DbParts, ProcessParts, router};
 use orest::sql::{BindValue, SqlQuery};
 use tower::ServiceExt;
 
@@ -124,6 +123,7 @@ fn todos() -> Relation {
                 type_name: "NUMBER".to_string(),
                 nullable: false,
                 position: 1,
+                virtual_column: false,
             },
             Column {
                 name: "TITLE".to_string(),
@@ -131,6 +131,7 @@ fn todos() -> Relation {
                 type_name: "VARCHAR2".to_string(),
                 nullable: true,
                 position: 2,
+                virtual_column: false,
             },
         ],
         primary_key: vec!["ID".to_string()],
@@ -149,6 +150,7 @@ fn projects() -> Relation {
                 type_name: "NUMBER".to_string(),
                 nullable: false,
                 position: 1,
+                virtual_column: false,
             },
             Column {
                 name: "NAME".to_string(),
@@ -156,6 +158,7 @@ fn projects() -> Relation {
                 type_name: "VARCHAR2".to_string(),
                 nullable: true,
                 position: 2,
+                virtual_column: false,
             },
         ],
         primary_key: vec!["ID".to_string()],
@@ -163,22 +166,24 @@ fn projects() -> Relation {
 }
 
 fn state(loaded: bool, database: FakeDatabase) -> Arc<AppState> {
-    state_configured(loaded, database, |config| {
-        config.db.anon_role = Some("anon".to_string());
+    state_configured(loaded, database, |db| {
+        db.anon_role = Some("anon".to_string());
     })
 }
 
-/// The same state with the authentication part configurable, which the root
-/// endpoint tests need.
+/// The same state with the database part configurable, which the root
+/// endpoint and row-limit tests need.
 fn state_configured(
     loaded: bool,
     database: FakeDatabase,
-    configure: impl FnOnce(&mut AppConfig),
+    configure: impl FnOnce(&mut DbConfig),
 ) -> Arc<AppState> {
-    let mut config = AppConfig::default();
-    config.db.schemas = vec!["API".to_string()];
-    configure(&mut config);
-    let mut schema = SchemaCache::new(config.db.schemas.clone(), IdentifierCase::Preserve);
+    let mut db_config = DbConfig {
+        schemas: vec!["API".to_string()],
+        ..Default::default()
+    };
+    configure(&mut db_config);
+    let mut schema = SchemaCache::new(db_config.schemas.clone(), IdentifierCase::Preserve);
     let mut todos = todos();
     todos.columns.push(Column {
         name: "PROJECT_ID".to_string(),
@@ -186,6 +191,7 @@ fn state_configured(
         type_name: "NUMBER".to_string(),
         nullable: true,
         position: 3,
+        virtual_column: false,
     });
     schema.insert_relation(todos);
     schema.insert_relation(projects());
@@ -203,19 +209,27 @@ fn state_configured(
         constraint_name: "FK_TODOS_PROJECT".to_string(),
         source_schema: "API".to_string(),
         source_table: "PROJECTS".to_string(),
-        source_columns: vec!["ID".to_string()],
-        target_schema: "API".to_string(),
+        target_columns: vec!["ID".to_string()],
+        source_columns: vec!["PROJECT_ID".to_string()],
         target_table: "TODOS".to_string(),
-        target_columns: vec!["PROJECT_ID".to_string()],
+        target_schema: "API".to_string(),
         cardinality: Cardinality::OneToMany,
     });
-    AppState::new(AppParts {
-        config,
-        schema,
-        database: Arc::new(database),
-        queries: Queries::disabled(),
-        schema_loaded: loaded,
+    AppState::new(ProcessParts {
+        server: ServerConfig::default(),
+        auth: AuthConfig {
+            jwt_secret: Some("secret".to_string()),
+            ..Default::default()
+        },
+        queries: QueriesConfig::default(),
         config_path: None,
+        databases: vec![DbParts {
+            name: "main".to_string(),
+            db: db_config,
+            schema,
+            database: Arc::new(database),
+            schema_loaded: loaded,
+        }],
     })
 }
 
@@ -245,7 +259,7 @@ async fn get_table_runs_the_planned_sql_and_renders_rows() {
 
     let (status, body) = get(
         state(true, database),
-        "/todos?select=id,title&id=gt.0&order=id.desc&limit=2",
+        "/main/todos?select=id,title&id=gt.0&order=id.desc&limit=2",
     )
     .await;
 
@@ -280,7 +294,7 @@ async fn neq_filters_compile_to_an_inequality() {
         total: None,
     };
 
-    let (status, body) = get(state(true, database), "/todos?id=neq.1").await;
+    let (status, body) = get(state(true, database), "/main/todos?id=neq.1").await;
 
     assert_eq!(status, StatusCode::OK, "{body}");
     let queries = recorder.queries();
@@ -301,7 +315,7 @@ async fn long_in_lists_are_split_below_the_oracle_limit() {
 
     let (status, body) = get(
         state(true, database),
-        &format!("/todos?id=in.({})", ids.join(",")),
+        &format!("/main/todos?id=in.({})", ids.join(",")),
     )
     .await;
 
@@ -320,7 +334,7 @@ async fn count_is_reported_in_content_range() {
         total: Some(5),
     };
     let request = Request::builder()
-        .uri("/todos?select=id")
+        .uri("/main/todos?select=id")
         .header("prefer", "count=exact")
         .body(Body::empty())
         .unwrap();
@@ -339,7 +353,7 @@ async fn reads_always_report_a_content_range() {
         total: None,
     };
     let request = Request::builder()
-        .uri("/todos?select=id")
+        .uri("/main/todos?select=id")
         .body(Body::empty())
         .unwrap();
     let response = router(state(true, database))
@@ -359,7 +373,7 @@ async fn an_offset_past_the_end_is_a_416() {
         total: Some(3),
     };
     let request = Request::builder()
-        .uri("/todos?select=id&offset=4&limit=2")
+        .uri("/main/todos?select=id&offset=4&limit=2")
         .header("prefer", "count=exact")
         .body(Body::empty())
         .unwrap();
@@ -381,7 +395,7 @@ async fn an_offset_at_the_end_is_an_empty_page() {
         total: Some(3),
     };
     let request = Request::builder()
-        .uri("/todos?select=id&offset=3&limit=2")
+        .uri("/main/todos?select=id&offset=3&limit=2")
         .header("prefer", "count=exact")
         .body(Body::empty())
         .unwrap();
@@ -402,7 +416,7 @@ async fn the_nulls_stripped_media_type_reaches_the_query() {
         total: None,
     };
     let request = Request::builder()
-        .uri("/todos?select=id")
+        .uri("/main/todos?select=id")
         .header("accept", "application/vnd.pgrst.object+json;nulls=stripped")
         .body(Body::empty())
         .unwrap();
@@ -427,11 +441,11 @@ async fn db_max_rows_caps_the_page() {
         rows: Vec::new(),
         total: None,
     };
-    let state = state_configured(true, database, |config| {
-        config.db.anon_role = Some("anon".to_string());
-        config.db.max_rows = Some(3);
+    let state = state_configured(true, database, |db| {
+        db.anon_role = Some("anon".to_string());
+        db.max_rows = Some(3);
     });
-    let (status, _) = get(state, "/todos?select=id").await;
+    let (status, _) = get(state, "/main/todos?select=id").await;
 
     assert_eq!(status, StatusCode::OK);
     let queries = recorder.queries();
@@ -444,14 +458,20 @@ async fn db_max_rows_caps_the_page() {
 
 #[tokio::test]
 async fn unknown_resources_are_reported_from_the_cache() {
-    let database = FakeDatabase {
+    let empty = || FakeDatabase {
         recorder: Recorder::default(),
         rows: Vec::new(),
         total: None,
     };
-    let (status, body) = get(state(true, database), "/missing").await;
+    // An unknown table under a known database is a cache miss (PGRST205).
+    let (status, body) = get(state(true, empty()), "/main/missing").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(body.contains("PGRST205"), "{body}");
+
+    // A single segment is a database name; an unknown one is a plain 404.
+    let (status, body) = get(state(true, empty()), "/missing").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(body.contains("PGRST125"), "{body}");
 }
 
 #[tokio::test]
@@ -461,7 +481,7 @@ async fn requests_are_refused_until_the_schema_cache_is_loaded() {
         rows: Vec::new(),
         total: None,
     };
-    let (status, body) = get(state(false, database), "/todos").await;
+    let (status, body) = get(state(false, database), "/main/todos").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(body.contains("PGRST002"), "{body}");
 }
@@ -474,7 +494,11 @@ async fn embedding_generates_correlated_subqueries() {
         rows: vec![r#"{"ID":1,"projects":{"NAME":"a"}}"#.to_string()],
         total: None,
     };
-    let (status, body) = get(state(true, database), "/todos?select=id,projects(name)").await;
+    let (status, body) = get(
+        state(true, database),
+        "/main/todos?select=id,projects(name)",
+    )
+    .await;
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, r#"[{"ID":1,"projects":{"NAME":"a"}}]"#);
@@ -501,7 +525,7 @@ async fn one_to_many_embeds_are_aggregated_with_their_own_paging() {
     };
     let (status, _) = get(
         state(true, database),
-        "/projects?select=id,todos(id)&todos.limit=2&todos.order=id.desc",
+        "/main/projects?select=id,todos(id)&todos.limit=2&todos.order=id.desc",
     )
     .await;
 
@@ -509,7 +533,7 @@ async fn one_to_many_embeds_are_aggregated_with_their_own_paging() {
     let queries = recorder.queries();
     let sql = &queries[0].sql;
     assert!(
-        sql.contains("JSON_ARRAYAGG(a2.\"pgrst_json\" RETURNING CLOB)"),
+        sql.contains("JSON_ARRAYAGG(a2.\"pgrst_json\" FORMAT JSON RETURNING CLOB)"),
         "{sql}"
     );
     // The order of an embedded resource belongs to its own subquery, so it has
@@ -528,7 +552,7 @@ async fn aggregate_selects_are_translated_to_group_by() {
     };
     let (status, body) = get(
         state(true, database),
-        "/todos?select=project_id,total:id.count()",
+        "/main/todos?select=project_id,total:id.count()",
     )
     .await;
 
@@ -554,7 +578,7 @@ async fn parameters_for_resources_that_are_not_embedded_are_rejected() {
         rows: Vec::new(),
         total: None,
     };
-    let (status, body) = get(state(true, database), "/todos?nope.id=eq.1").await;
+    let (status, body) = get(state(true, database), "/main/todos?nope.id=eq.1").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(body.contains("PGRST108"), "{body}");
 }
@@ -566,7 +590,7 @@ async fn the_root_document_describes_the_schema_cache() {
         rows: Vec::new(),
         total: None,
     };
-    let request = Request::builder().uri("/").body(Body::empty()).unwrap();
+    let request = Request::builder().uri("/main").body(Body::empty()).unwrap();
     let response = router(state(true, database))
         .oneshot(request)
         .await
@@ -586,8 +610,8 @@ async fn the_root_document_is_not_public_when_anonymous_access_is_disabled() {
         rows: Vec::new(),
         total: None,
     };
-    let state = state_configured(true, database, |config| config.db.anon_role = None);
-    let request = Request::builder().uri("/").body(Body::empty()).unwrap();
+    let state = state_configured(true, database, |db| db.anon_role = None);
+    let request = Request::builder().uri("/main").body(Body::empty()).unwrap();
     let response = router(state).oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
@@ -602,9 +626,8 @@ async fn the_root_document_accepts_a_token_from_the_query_string() {
         rows: Vec::new(),
         total: None,
     };
-    let state = state_configured(true, database, |config| {
-        config.db.anon_role = None;
-        config.auth.jwt_secret = Some("secret".to_string());
+    let state = state_configured(true, database, |db| {
+        db.anon_role = None;
     });
     let token = jsonwebtoken::encode(
         &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
@@ -613,7 +636,7 @@ async fn the_root_document_accepts_a_token_from_the_query_string() {
     )
     .unwrap();
     let request = Request::builder()
-        .uri(format!("/?access_token={token}"))
+        .uri(format!("/main?access_token={token}"))
         .body(Body::empty())
         .unwrap();
     let response = router(state).oneshot(request).await.unwrap();

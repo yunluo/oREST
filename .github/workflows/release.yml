@@ -64,7 +64,7 @@ jobs:
           $stage = Join-Path 'dist' $name
           New-Item -ItemType Directory -Force -Path (Join-Path $stage 'config') | Out-Null
           Copy-Item $exe $stage
-          Copy-Item 'config\orest.conf.example' (Join-Path $stage 'config')
+          Copy-Item 'config\orest.toml.example' (Join-Path $stage 'config')
           Copy-Item 'README.md' $stage
 
           Compress-Archive -Path $stage -DestinationPath "dist\$name.zip" -Force
@@ -86,9 +86,9 @@ jobs:
           body: |
             Windows x64 发布包，已启用 `oracle` feature（纯 Rust 驱动，无需 Oracle Instant Client）。
 
-            包内包含 `orest.exe`、`config\orest.conf.example`、`README.md`（运行说明）。
-            解压后复制 `config\orest.conf.example` 为 `config\orest.conf` 并填入数据库连接串，
-            再执行 `.\orest.exe config\orest.conf`。
+            包内包含 `orest.exe`、`config\orest.toml.example`、`README.md`（运行说明）。
+            解压后复制 `config\orest.toml.example` 为 `config\orest.toml` 并填入数据库连接串，
+            再执行 `.\orest.exe config\orest.toml`。支持多库（每个库一个 `[db.<名称>]` 段，统一走 `/<名称>/...` 前缀）与 Oracle 10g。
           files: dist/*.zip
           fail_on_unmatched_files: true
           generate_release_notes: true

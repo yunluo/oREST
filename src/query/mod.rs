@@ -111,7 +111,7 @@ impl QueryParams {
                         merge_range(&mut ranges_by_path, path, offset, false);
                     }
                 }
-                "and" | "or" => {
+                "and" | "or" | "not.and" | "not.or" => {
                     let tree = logic::parse_logic_tree(&last, value).map_err(to_api_error)?;
                     params.logic.push((path, tree));
                 }
@@ -247,6 +247,18 @@ mod tests {
         let (path, last) = parse_tree_path("actors.not.or").unwrap();
         assert_eq!(path, vec!["actors".to_string()]);
         assert_eq!(last, "not.or");
+    }
+
+    #[test]
+    fn negated_logic_trees_parse_end_to_end() {
+        let params = QueryParams::parse(&pairs(&[("not.and", "(id.eq.1,id.eq.2)")])).unwrap();
+        assert_eq!(params.logic.len(), 1);
+        assert!(params.logic[0].1.negate);
+        assert!(params.logic[0].0.is_empty());
+
+        let params = QueryParams::parse(&pairs(&[("actors.not.or", "(id.eq.1,id.eq.2)")])).unwrap();
+        assert_eq!(params.logic[0].0, vec!["actors".to_string()]);
+        assert!(params.logic[0].1.negate);
     }
 
     #[test]

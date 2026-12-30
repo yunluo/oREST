@@ -105,8 +105,8 @@ impl RangeQuery {
             (Some(a), None) => Some(a.saturating_sub(offset.saturating_sub(self.offset))),
             (None, Some(b)) => Some(b.saturating_sub(offset.saturating_sub(other.offset))),
             (Some(a), Some(b)) => {
-                let end_a = self.offset + a;
-                let end_b = other.offset + b;
+                let end_a = self.offset.saturating_add(a);
+                let end_b = other.offset.saturating_add(b);
                 let end = end_a.min(end_b);
                 Some(end.saturating_sub(offset))
             }
@@ -124,7 +124,7 @@ impl RangeQuery {
             return format!("*/{total}");
         }
         let first = self.offset;
-        let last = self.offset + returned as u64 - 1;
+        let last = self.offset.saturating_add(returned as u64 - 1);
         format!("{first}-{last}/{total}")
     }
 

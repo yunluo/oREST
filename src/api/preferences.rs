@@ -158,18 +158,14 @@ impl Preferences {
                 }
             }
             if prefs.timezone.is_none() {
-                if let Some(tz) = token.strip_prefix("timezone=") {
-                    prefs.timezone = Some(tz.trim().to_string());
-                    continue;
-                }
-                if let Some(tz) = token.strip_prefix("timezone=") {
-                    prefs.timezone = Some(tz.trim().to_string());
+                if lower.starts_with("timezone=") {
+                    prefs.timezone = Some(token["timezone=".len()..].trim().to_string());
                     continue;
                 }
             }
             if prefs.max_affected.is_none() {
-                if let Some(value) = token.strip_prefix("max-affected=") {
-                    if let Ok(parsed) = value.trim().parse::<u64>() {
+                if lower.starts_with("max-affected=") {
+                    if let Ok(parsed) = token["max-affected=".len()..].trim().parse::<u64>() {
                         prefs.max_affected = Some(parsed);
                         continue;
                     }
@@ -339,5 +335,13 @@ mod tests {
     fn timezone_length_is_validated() {
         let prefs = parse("timezone=012345678901234567890123456789");
         assert_eq!(prefs.validate().unwrap_err().code, "PGRST129");
+    }
+
+    #[test]
+    fn preference_names_are_case_insensitive() {
+        let prefs = parse("Timezone=UTC, Max-Affected=5");
+        assert_eq!(prefs.timezone.as_deref(), Some("UTC"));
+        assert_eq!(prefs.max_affected, Some(5));
+        assert!(prefs.invalid.is_empty());
     }
 }

@@ -24,11 +24,12 @@
 //! stored in the configuration file or in the database.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use crate::config::{AppConfig, ScriptRule};
+use crate::config::{QueriesConfig, ScriptRule};
 use crate::error::ApiError;
 use crate::sql::ident::quote;
 use crate::sql::{BindValue, SqlQuery};
@@ -51,6 +52,12 @@ const MAX_IDENT_LENGTH: usize = 128;
 
 /// Maximum number of dotted parts of `{{ident:...}}`/`{{order:...}}`.
 const MAX_IDENT_SEGMENTS: usize = 3;
+
+/// Total binds one rendered statement may carry, so a flood of `?ids=…`
+/// duplicates cannot build a giant statement out of a `{{bindList:...}}`
+/// placeholder. Same number as Oracle's practical `IN`-list bound
+/// (`crate::sql::MAX_IN_LIST`).
+const MAX_BINDS: usize = 1000;
 
 // ---------------------------------------------------------------------------
 // Template language
@@ -89,14 +96,20 @@ impl CompiledScript {
     /// Renders the statement, binding request values and applying the row cap.
     ///
     /// `pairs` is the raw query string (duplicates kept), so `{{bindList:x}}`
-    /// sees every `x=` occurrence and `{{bind:x}}` the first one.
+    /// sees every `x=` occurrence and `{{bind:x}}` the first one. `legacy`
+    /// marks a server without `OFFSET`/`FETCH` (Oracle < 12.1): pagination
+    /// numbers the whole statement with `ROWNUM` instead of emitting a clause.
     pub fn render(
         &self,
         pairs: &[(String, Option<String>)],
         max_rows: Option<u64>,
+        legacy: bool,
     ) -> Result<SqlQuery, ApiError> {
         let mut sql = String::new();
         let mut binds: Vec<BindValue> = Vec::new();
+        // Set on legacy servers, where `{{limit:...}}` cannot render an inline
+        // clause and the whole statement is wrapped instead.
+        let mut page: Option<(u64, u64)> = None;
 
         for op in &self.ops {
             match op {
@@ -110,6 +123,11 @@ impl CompiledScript {
                     let values = values_for(pairs, key);
                     if values.is_empty() {
                         return Err(missing_parameter(key));
+                    }
+                    if binds.len() + values.len() > MAX_BINDS {
+                        return Err(invalid(format!(
+                            "the '{key}' parameter list exceeds {MAX_BINDS} values"
+                        )));
                     }
                     let placeholders: Vec<String> = values
                         .into_iter()
@@ -130,9 +148,16 @@ impl CompiledScript {
                     let value = required_value(pairs, key)?;
                     sql.push_str(&order_clause(&value, key)?);
                 }
-                Op::Limit { page, size } => {
-                    let clause = limit_clause(pairs, page, size.as_deref(), max_rows)?;
-                    sql.push_str(&clause);
+                Op::Limit {
+                    page: page_key,
+                    size,
+                } => {
+                    if legacy {
+                        page = Some(page_bounds(pairs, page_key, size.as_deref(), max_rows)?);
+                    } else {
+                        let clause = limit_clause(pairs, page_key, size.as_deref(), max_rows)?;
+                        sql.push_str(&clause);
+                    }
                 }
             }
         }
@@ -143,10 +168,28 @@ impl CompiledScript {
         if !self.is_paged()
             && let Some(limit) = max_rows
         {
-            sql = format!("SELECT * FROM (\n{sql}\n) \"OREST_QUERY\" FETCH NEXT {limit} ROWS ONLY");
+            if legacy {
+                sql = format!(
+                    "SELECT * FROM (SELECT orest_i.*, ROWNUM AS \"OREST_RN\" FROM (\n{sql}\n) orest_i) WHERE \"OREST_RN\" <= {limit}"
+                );
+            } else {
+                sql = format!(
+                    "SELECT * FROM (\n{sql}\n) \"OREST_QUERY\" FETCH NEXT {limit} ROWS ONLY"
+                );
+            }
+        }
+        if let Some((skip, size)) = page {
+            let mut numbered =
+                format!("SELECT orest_i.*, ROWNUM AS \"OREST_RN\" FROM (\n{sql}\n) orest_i");
+            let _ = write!(numbered, " WHERE ROWNUM <= {}", skip.saturating_add(size));
+            if skip > 0 {
+                sql = format!("SELECT * FROM (\n{numbered}\n) WHERE \"OREST_RN\" > {skip}");
+            } else {
+                sql = numbered;
+            }
         }
 
-        Ok(SqlQuery { sql, binds })
+        Ok(SqlQuery::plain(sql, binds))
     }
 }
 
@@ -433,6 +476,17 @@ fn limit_clause(
     size_key: Option<&str>,
     max_rows: Option<u64>,
 ) -> Result<String, ApiError> {
+    let (skip, size) = page_bounds(pairs, page_key, size_key, max_rows)?;
+    Ok(format!("OFFSET {skip} ROWS FETCH NEXT {size} ROWS ONLY"))
+}
+
+/// `(rows to skip, rows to return)` for a `{{limit:page,size}}` placeholder.
+fn page_bounds(
+    pairs: &[(String, Option<String>)],
+    page_key: &str,
+    size_key: Option<&str>,
+    max_rows: Option<u64>,
+) -> Result<(u64, u64), ApiError> {
     let page = match values_for(pairs, page_key).first() {
         None => 1,
         Some(value) => parse_page(value, page_key)?,
@@ -445,7 +499,7 @@ fn limit_clause(
         },
     };
     let skip = (page - 1).saturating_mul(size);
-    Ok(format!("OFFSET {skip} ROWS FETCH NEXT {size} ROWS ONLY"))
+    Ok((skip, size))
 }
 
 fn parse_page(value: &str, key: &str) -> Result<u64, ApiError> {
@@ -681,8 +735,10 @@ impl Queries {
 
     /// Loads `queries-path`: every `<location>/<name>.read.sql` is compiled once
     /// so syntax errors surface at startup instead of on the first request.
-    pub fn load(config: &AppConfig) -> Self {
-        let Some(configured) = config.queries.path.as_deref() else {
+    /// `jwt_secret` guards the ACL (`restrict`); without it the whole feature
+    /// is disabled (fail close).
+    pub fn load(config: &QueriesConfig, jwt_secret: Option<&str>) -> Self {
+        let Some(configured) = config.path.as_deref() else {
             return Self::disabled();
         };
         let base = match std::fs::canonicalize(configured) {
@@ -696,19 +752,21 @@ impl Queries {
             }
         };
 
-        let mut restrict = config.queries.restrict;
-        if restrict && config.auth.jwt_secret.is_none() {
-            tracing::warn!(
-                "queries-restrict requires jwt-secret; query script access control is disabled"
+        // Fail close: an ACL the operator asked for must never silently turn
+        // into "everything allowed" because a secret is missing. The feature is
+        // switched off instead, so `/_QUERIES` reports 404 everywhere.
+        if config.restrict && jwt_secret.is_none() {
+            tracing::error!(
+                "queries-restrict requires jwt-secret; the whole query script feature is disabled"
             );
-            restrict = false;
+            return Self::disabled();
         }
 
         let queries = Self {
             enabled: true,
             base,
-            restrict,
-            rules: config.queries.scripts.clone(),
+            restrict: config.restrict,
+            rules: config.scripts.clone(),
             entries: Mutex::new(HashMap::new()),
         };
 
@@ -929,7 +987,7 @@ mod tests {
     fn render(source: &str, pairs: &[(&str, &str)], max_rows: Option<u64>) -> SqlQuery {
         compile("reports", "sample", source)
             .unwrap()
-            .render(&params(pairs), max_rows)
+            .render(&params(pairs), max_rows, false)
             .unwrap()
     }
 
@@ -971,7 +1029,7 @@ mod tests {
     #[test]
     fn missing_parameters_are_reported_by_name() {
         let script = compile("reports", "sample", "SELECT {{bind:title}} FROM t").unwrap();
-        let error = script.render(&params(&[]), None).unwrap_err();
+        let error = script.render(&params(&[]), None, false).unwrap_err();
         assert_eq!(error.code, "PGRSTX02");
         assert!(error.message.contains("Missing"));
         let details = error.details.unwrap().to_string();
@@ -990,7 +1048,7 @@ mod tests {
         for value in ["t; DROP TABLE x", "t\") --", "1table", "a.b.c.d"] {
             let script = compile("reports", "sample", "SELECT * FROM {{ident:table}}").unwrap();
             let error = script
-                .render(&params(&[("table", value)]), None)
+                .render(&params(&[("table", value)]), None, false)
                 .unwrap_err();
             assert_eq!(error.code, "PGRSTX02", "value {value} must be refused");
             assert!(
@@ -1020,7 +1078,7 @@ mod tests {
         .unwrap();
         for value in ["id desc", "(SELECT 1)", "id..desc", "*"] {
             let error = script
-                .render(&params(&[("sort", value)]), None)
+                .render(&params(&[("sort", value)]), None, false)
                 .unwrap_err();
             assert_eq!(error.code, "PGRSTX02", "value {value} must be refused");
         }
@@ -1054,7 +1112,7 @@ mod tests {
             (vec![("size", "0")], None),
             (vec![("size", "500")], Some(100)),
         ] {
-            let error = script.render(&params(&pairs), max_rows).unwrap_err();
+            let error = script.render(&params(&pairs), max_rows, false).unwrap_err();
             assert_eq!(error.code, "PGRSTX02");
         }
     }
@@ -1073,6 +1131,39 @@ mod tests {
         assert_eq!(
             query.sql,
             "SELECT * FROM t OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY"
+        );
+    }
+
+    #[test]
+    fn legacy_servers_page_scripts_with_rownum() {
+        let script = compile("reports", "sample", "SELECT * FROM t {{limit:page,size}}").unwrap();
+        let query = script
+            .render(&params(&[("page", "2"), ("size", "20")]), Some(100), true)
+            .unwrap();
+        // No inline `OFFSET`/`FETCH`: the whole statement is numbered instead.
+        assert!(!query.sql.contains("OFFSET"), "{}", query.sql);
+        assert!(
+            query.sql.contains(
+                "ROWNUM AS \"OREST_RN\" FROM (\nSELECT * FROM t \n) orest_i WHERE ROWNUM <= 40"
+            ),
+            "{}",
+            query.sql
+        );
+        assert!(query.sql.contains("WHERE ROWNUM <= 40"), "{}", query.sql);
+        assert!(
+            query.sql.contains("WHERE \"OREST_RN\" > 20"),
+            "{}",
+            query.sql
+        );
+
+        // The outer cap uses the same window on a legacy server.
+        let script = compile("reports", "sample", "SELECT * FROM t").unwrap();
+        let query = script.render(&params(&[]), Some(5), true).unwrap();
+        assert!(!query.sql.contains("FETCH"), "{}", query.sql);
+        assert!(
+            query.sql.contains("WHERE \"OREST_RN\" <= 5"),
+            "{}",
+            query.sql
         );
     }
 
@@ -1125,6 +1216,53 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn a_bind_list_is_capped() {
+        let script = compile(
+            "reports",
+            "sample",
+            "SELECT * FROM t WHERE id IN {{bindList:ids}}",
+        )
+        .unwrap();
+        // Exactly at the limit still renders; one more value is refused.
+        let pairs: Vec<(String, Option<String>)> = (0..MAX_BINDS)
+            .map(|index| ("ids".to_string(), Some(index.to_string())))
+            .collect();
+        assert!(
+            script.render(&pairs, None, false).is_ok(),
+            "the limit itself must pass"
+        );
+        let pairs: Vec<(String, Option<String>)> = (0..=MAX_BINDS)
+            .map(|index| ("ids".to_string(), Some(index.to_string())))
+            .collect();
+        let error = script.render(&pairs, None, false).unwrap_err();
+        assert_eq!(error.code, "PGRSTX02");
+    }
+
+    #[test]
+    fn restrict_without_a_jwt_secret_disables_the_whole_feature() {
+        let base =
+            std::env::temp_dir().join(format!("orest-queries-restrict-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.to_string_lossy().replace('\\', "/");
+
+        let config = crate::config::AppConfig::from_toml(&format!(
+            "[db.main]\nuri = \"oracle://u:p@h:1521/s\"\n[queries]\npath = \"{path}\"\nrestrict = true\n"
+        ))
+        .unwrap();
+        assert!(
+            !Queries::load(&config.queries, config.auth.jwt_secret.as_deref()).is_enabled(),
+            "a requested ACL without its secret must fail closed"
+        );
+
+        let config = crate::config::AppConfig::from_toml(&format!(
+            "[db.main]\nuri = \"oracle://u:p@h:1521/s\"\n[jwt]\nsecret = \"s\"\n[queries]\npath = \"{path}\"\nrestrict = true\n"
+        ))
+        .unwrap();
+        assert!(Queries::load(&config.queries, config.auth.jwt_secret.as_deref()).is_enabled());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

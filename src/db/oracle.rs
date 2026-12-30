@@ -32,7 +32,7 @@ use crate::db::{Database, DbJob, DbSession, QueryOutcome};
 use crate::error::{ApiError, ora_code};
 use crate::schema::SchemaCache;
 use crate::schema::load;
-use crate::sql::{BindValue, SqlQuery};
+use crate::sql::{BindValue, JsonKind, SqlQuery};
 
 /// How often an idle pooled connection is pinged before being reused.
 const PING_INTERVAL: Duration = Duration::from_secs(60);
@@ -85,7 +85,8 @@ struct PoolGeneration {
 
 /// A session that could not be reset, kept out of the pool for good.
 struct Discarded {
-    connection: Connection,
+    /// Held, never read: dropping is what must NOT hand it back to the pool.
+    _connection: Connection,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -367,7 +368,7 @@ fn discard_session(
 ) {
     match discarded.lock() {
         Ok(mut list) => list.push(Discarded {
-            connection,
+            _connection: connection,
             _permit: permit,
         }),
         Err(_) => {
@@ -527,25 +528,15 @@ impl OracleSession {
 
     /// Restores role, context and current schema before the session is reused.
     fn reset(&mut self) -> Result<(), ApiError> {
-        let mut first_error = None;
-        for statement in session::reset(&self.default_schema, self.jwt_context)? {
-            if let Err(error) = self.run(&statement) {
-                first_error.get_or_insert(error);
-            }
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+        self.run(&session::reset(&self.default_schema, self.jwt_context)?)
+            .map(|_| ())
     }
 
     /// Pins the date and timestamp formats of the session to ISO-8601, so that
-    /// text binds compare correctly against `DATE`/`TIMESTAMP` columns.
+    /// text binds compare correctly against `DATE`/`TIMESTAMP` columns. One
+    /// anonymous block, one round trip.
     fn set_nls_formats(&mut self) -> Result<(), ApiError> {
-        for statement in session::nls_formats() {
-            self.run(&statement)?;
-        }
-        Ok(())
+        self.run(&session::nls_block()).map(|_| ())
     }
 
     /// Hands the connection to the pool generation's graveyard instead of
@@ -572,25 +563,52 @@ impl DbSession for OracleSession {
             .map_err(driver_error)?;
 
         let columns = cursor.columns();
-        let json_index = columns
-            .iter()
-            .position(|column| column.name().eq_ignore_ascii_case("pgrst_json"))
-            .ok_or_else(|| {
-                ApiError::from_db(
-                    None,
-                    "the statement did not return a pgrst_json column",
-                    None,
-                )
-            })?;
+        // A legacy server has no `pgrst_json`: the plain columns assemble into
+        // the JSON documents the rest of the pipeline expects.
+        let assembly = query.assembly.as_ref();
         let total_index = columns
             .iter()
             .position(|column| column.name().eq_ignore_ascii_case("pgrst_total"));
+        let missing = |name: &str| {
+            ApiError::from_db(
+                None,
+                format!("the statement did not return the {name} column"),
+                None,
+            )
+        };
+        let mut key_indexes = Vec::with_capacity(assembly.map_or(1, |a| a.keys.len()));
+        let keys: Vec<(&str, JsonKind)> = match assembly {
+            Some(assembly) => assembly
+                .keys
+                .iter()
+                .map(|(key, kind)| (key.as_str(), *kind))
+                .collect(),
+            None => vec![("pgrst_json", JsonKind::Text)],
+        };
+        for (key, _) in &keys {
+            let Some(index) = columns
+                .iter()
+                .position(|column| column.name().eq_ignore_ascii_case(key))
+            else {
+                return Err(missing(key));
+            };
+            key_indexes.push(index);
+        }
 
         let mut rows = Vec::new();
         let mut total = None;
         for row in cursor {
             let row = row.map_err(driver_error)?;
-            rows.push(json_value(&row, json_index)?);
+            match assembly {
+                Some(assembly) => {
+                    let mut values = Vec::with_capacity(assembly.keys.len());
+                    for index in &key_indexes {
+                        values.push(plain_value(&row, *index)?);
+                    }
+                    rows.push(crate::sql::assemble_row(assembly, &values)?);
+                }
+                None => rows.push(json_value(&row, key_indexes[0])?),
+            }
             if total.is_none() {
                 total = match total_index {
                     Some(index) => row.get::<Option<i64>>(index).map_err(driver_error)?,
@@ -658,12 +676,14 @@ impl DbSession for OracleSession {
 /// `NULL` is bound as a `VARCHAR2` null; Oracle coerces it to the column type
 /// of the comparison. `BindValue::Number` becomes a `NUMBER` bind when it fits
 /// an `i64` and stays text otherwise (keeping full decimal precision).
+/// `BindValue::Bool` is bound as `NUMBER(1)` (`1`/`0`): Oracle only has a SQL
+/// `BOOLEAN` type from 23ai, and pre-23ai servers reject the `BOOLEAN` bind
+/// type outright.
 pub struct PreparedBinds(Vec<Prepared>);
 
 enum Prepared {
     Text(Option<String>),
     Number(Option<i64>),
-    Bool(Option<bool>),
     Bytes(Option<Vec<u8>>),
 }
 
@@ -672,7 +692,6 @@ impl Prepared {
         match self {
             Prepared::Text(value) => value,
             Prepared::Number(value) => value,
-            Prepared::Bool(value) => value,
             Prepared::Bytes(value) => value,
         }
     }
@@ -690,7 +709,7 @@ impl PreparedBinds {
                         Ok(number) => Prepared::Number(Some(number)),
                         Err(_) => Prepared::Text(Some(value.clone())),
                     },
-                    BindValue::Bool(value) => Prepared::Bool(Some(*value)),
+                    BindValue::Bool(value) => Prepared::Number(Some(i64::from(*value))),
                     BindValue::Bytes(value) => Prepared::Bytes(Some(value.clone())),
                 })
                 .collect(),
@@ -718,6 +737,76 @@ fn json_value(row: &oracledb::Row, index: usize) -> Result<String, ApiError> {
             Err(_) => Err(driver_error(string_error)),
         },
     }
+}
+
+/// Reads a plain column as text; `NULL` is `None`. Same `CLOB` fallback as
+/// [`json_value`].
+///
+/// The legacy (pre-12.2) projection returns plain SQL columns instead of a
+/// `pgrst_json` CLOB, so the fetch layer has to turn each column's native value
+/// into the JSON text the response expects. `DATE`/`TIMESTAMP`, binary
+/// floats/doubles, booleans and RAW need their own conversions: the driver's
+/// `String` conversion only handles character types, ROWID and NUMBER.
+fn plain_value(row: &oracledb::Row, index: usize) -> Result<Option<String>, ApiError> {
+    let db_type = row.columns()[index].db_type();
+    if db_type.is_date_type() {
+        // `OracleTimestamp` covers DATE, TIMESTAMP, TIMESTAMP WITH [LOCAL]
+        // TIME ZONE and renders ISO-8601 via Display.
+        return row
+            .get::<Option<oracledb::OracleTimestamp>>(index)
+            .map(|value| value.map(|timestamp| timestamp.to_string()))
+            .map_err(driver_error);
+    }
+    if db_type == oracledb::DB_TYPE_BINARY_FLOAT {
+        return row
+            .get::<Option<f32>>(index)
+            .map(|value| value.map(|number| number.to_string()))
+            .map_err(driver_error);
+    }
+    if db_type == oracledb::DB_TYPE_BINARY_DOUBLE {
+        return row
+            .get::<Option<f64>>(index)
+            .map(|value| value.map(|number| number.to_string()))
+            .map_err(driver_error);
+    }
+    if db_type == oracledb::DB_TYPE_BOOLEAN {
+        return row
+            .get::<Option<bool>>(index)
+            .map(|value| value.map(|flag| flag.to_string()))
+            .map_err(driver_error);
+    }
+    if db_type.is_binary_type() {
+        return row
+            .get::<Option<Vec<u8>>>(index)
+            .map(|value| value.map(|bytes| hex_bytes(&bytes)))
+            .map_err(driver_error);
+    }
+    match row.get::<Option<String>>(index) {
+        Ok(value) => Ok(value),
+        Err(string_error) => match row.get::<oracledb::Lob>(index) {
+            Ok(mut lob) => {
+                let mut buffer = Vec::new();
+                lob.read_to_end(&mut buffer)
+                    .map_err(|error| ApiError::from_db(None, error.to_string(), None))?;
+                let text = String::from_utf8(buffer)
+                    .map_err(|error| ApiError::from_db(None, error.to_string(), None))?;
+                Ok(Some(text))
+            }
+            Err(_) => Err(driver_error(string_error)),
+        },
+    }
+}
+
+/// `\x`-prefixed lowercase hex, the same shape PostgreSQL's `bytea` output
+/// uses. Legacy JSON assembly can only emit a string for binary columns.
+fn hex_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(2 + bytes.len() * 2);
+    out.push_str("\\x");
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 /// Maps a driver error to the PostgREST-shaped error model, keeping the `ORA`
@@ -748,7 +837,6 @@ impl OracleDatabase {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::AppConfig;
 
     #[test]
     fn binds_are_typed_and_alive() {
@@ -764,6 +852,9 @@ mod tests {
         assert_eq!(refs.len(), 6);
         assert_eq!(refs[1].max_size(), 3);
         assert_eq!(refs[5].max_size(), 3);
+        // Booleans are bound as NUMBER (1/0): pre-23ai Oracle rejects the
+        // BOOLEAN bind type.
+        assert_eq!(refs[4].db_type(), oracledb::DB_TYPE_NUMBER);
         // The trait objects outlive the call: they borrow from `binds`.
         drop(refs);
         drop(binds);
@@ -861,10 +952,12 @@ mod tests {
 
     #[test]
     fn the_pool_config_follows_the_settings() {
-        let mut config = AppConfig::default();
-        config.db.pool_size = 7;
-        config.db.pool_min = 2;
-        let pool = pool_config(&config.db).unwrap();
+        let db_config = crate::config::DbConfig {
+            pool_size: 7,
+            pool_min: 2,
+            ..Default::default()
+        };
+        let pool = pool_config(&db_config).unwrap();
         assert_eq!(pool.max_connections(), 7);
         assert_eq!(pool.min_connections(), 2);
         assert_eq!(pool.ping_interval(), Some(PING_INTERVAL));

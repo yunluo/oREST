@@ -1,6 +1,10 @@
-# 自定义查询脚本与重载（`/_QUERIES`、`POST /_reload`）
+# 自定义查询脚本与重载（`/<库名>/_QUERIES`、`POST /_reload`）
 
 本文记录 oREST 的“让用户写 SQL”能力：设计取舍、模板语言、权限模型、错误码，以及配置/schema cache 的重载机制。
+
+oREST 没有默认库：每个数据库都是 `[db.<名称>]` 段，脚本路径一律是
+`GET /<库名>/_QUERIES/{location}/{name}`；`POST /_reload` 是进程级端点，重建全部库。
+下文示例省略库名前缀。
 
 当前实现是 **Phase 1：只读脚本**。写脚本（`.write.sql` / `.update.sql` / `.delete.sql`）、数据库表存储、`/_QUERIES/registry` 管理口均未实现，本文在第 4 节说明它们的既定方向，避免以后走样。
 
@@ -96,14 +100,16 @@ SELECT * FROM (
 
 ## 5. 配置项
 
+以下键位于 `[queries]` 组（`[server]` 组含 `reload-token`）；环境变量覆盖同名顶层键，仅作用于默认库。
+
 | 配置 | 环境变量 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| `queries-path` | `PGRST_QUERIES_PATH` | 无（功能关闭） | 脚本根目录；必须存在且可读，否则关闭并告警。空串等同未设置 |
-| `queries-restrict` | `PGRST_QUERIES_RESTRICT` | `false` | 打开后默认拒绝；需要 `jwt-secret`，否则自动降级为不限制并告警 |
-| `queries-scripts` | `PGRST_QUERIES_SCRIPTS` | 空 | 逗号分隔的 `location/name`，`*` 匹配任意段；段字符集与 URL 一致，写错在启动时报错 |
-| `server-reload-token` | `PGRST_SERVER_RELOAD_TOKEN` | 无（端点不存在） | `POST /_reload` 的共享密钥，见第 8 节 |
+| `queries.path` | `PGRST_QUERIES_PATH` | 无（功能关闭） | 脚本根目录；必须存在且可读，否则关闭并告警 |
+| `queries.restrict` | `PGRST_QUERIES_RESTRICT` | `false` | 打开后默认拒绝；需要 `jwt.secret`，否则整个查询脚本功能禁用（fail close），`/_QUERIES` 一律 404 |
+| `queries.scripts` | `PGRST_QUERIES_SCRIPTS` | 空 | TOML 数组的 `location/name`，`*` 匹配任意段；段字符集与 URL 一致，写错在启动时报错 |
+| `server.reload-token` | `PGRST_SERVER_RELOAD_TOKEN` | 无（端点不存在） | `POST /_reload` 的共享密钥，见第 8 节 |
 
-`queries-path` 为空时，`/_QUERIES/...` 一律 404（不暴露“功能是否部署”的差异）。
+`queries.path` 未设置时，`/_QUERIES/...` 一律 404（不暴露“功能是否部署”的差异）。
 
 ## 6. 权限三层模型
 

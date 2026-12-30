@@ -11,14 +11,13 @@ use std::sync::{Arc, Mutex};
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
-use orest::config::{AppConfig, IdentifierCase};
+use orest::config::{AuthConfig, DbConfig, IdentifierCase, QueriesConfig, ServerConfig};
 use orest::db::{Database, DbJob, DbSession, QueryOutcome};
 use orest::error::ApiError;
-use orest::queries::Queries;
 use orest::schema::{
     Column, ColumnType, ParamMode, Relation, RelationKind, Routine, RoutineParam, SchemaCache,
 };
-use orest::server::{AppParts, AppState, router};
+use orest::server::{AppState, DbParts, ProcessParts, router};
 use orest::sql::{BindValue, SqlQuery};
 use serde_json::json;
 use tower::ServiceExt;
@@ -156,6 +155,7 @@ fn column(name: &str, data_type: ColumnType, type_name: &str) -> Column {
         type_name: type_name.to_string(),
         nullable: true,
         position: 1,
+        virtual_column: false,
     }
 }
 
@@ -205,18 +205,33 @@ fn cache() -> SchemaCache {
 }
 
 fn state(database: FakeDatabase) -> Arc<AppState> {
-    let mut config = AppConfig::default();
-    config.db.schemas = vec!["API".to_string()];
-    config.db.anon_role = Some("anon".to_string());
-    config.db.jwt_context = true;
-    config.auth.jwt_secret = Some("secret".to_string());
-    AppState::new(AppParts {
-        config,
-        schema: cache(),
-        database: Arc::new(database),
-        queries: Queries::disabled(),
-        schema_loaded: true,
+    state_with(
+        database,
+        DbConfig {
+            schemas: vec!["API".to_string()],
+            anon_role: Some("anon".to_string()),
+            jwt_context: true,
+            ..Default::default()
+        },
+    )
+}
+
+fn state_with(database: FakeDatabase, db_config: DbConfig) -> Arc<AppState> {
+    AppState::new(ProcessParts {
+        server: ServerConfig::default(),
+        auth: AuthConfig {
+            jwt_secret: Some("secret".to_string()),
+            ..Default::default()
+        },
+        queries: QueriesConfig::default(),
         config_path: None,
+        databases: vec![DbParts {
+            name: "main".to_string(),
+            db: db_config,
+            schema: cache(),
+            database: Arc::new(database),
+            schema_loaded: true,
+        }],
     })
 }
 
@@ -260,7 +275,7 @@ async fn mutations_always_report_a_content_range() {
     let (_, headers, _) = send(
         state(database(&recorder)),
         "POST",
-        "/todos",
+        "/main/todos",
         Some(r#"{"id":1}"#),
         &[("prefer", "return=minimal")],
     )
@@ -271,7 +286,7 @@ async fn mutations_always_report_a_content_range() {
     let (_, headers, _) = send(
         state(database(&recorder)),
         "POST",
-        "/todos",
+        "/main/todos",
         Some(r#"{"id":1}"#),
         &[("prefer", "return=minimal"), ("prefer", "count=exact")],
     )
@@ -282,7 +297,7 @@ async fn mutations_always_report_a_content_range() {
     let (_, headers, _) = send(
         state(database(&recorder)),
         "DELETE",
-        "/todos?id=eq.1",
+        "/main/todos?id=eq.1",
         None,
         &[("prefer", "return=minimal"), ("prefer", "count=exact")],
     )
@@ -294,7 +309,7 @@ async fn mutations_always_report_a_content_range() {
     let (_, headers, _) = send(
         state(database(&recorder)),
         "PATCH",
-        "/todos?id=eq.1",
+        "/main/todos?id=eq.1",
         Some(r#"{"title":"b"}"#),
         &[("prefer", "return=minimal")],
     )
@@ -303,19 +318,153 @@ async fn mutations_always_report_a_content_range() {
 }
 
 #[tokio::test]
+async fn disabled_methods_answer_405_without_touching_the_database() {
+    let recorder = Recorder::default();
+    let state = state_with(
+        database(&recorder),
+        DbConfig {
+            schemas: vec!["API".to_string()],
+            anon_role: Some("anon".to_string()),
+            disabled_methods: vec!["DELETE".to_string()],
+            ..Default::default()
+        },
+    );
+
+    let (status, _, body) = send(
+        state.clone(),
+        "DELETE",
+        "/main/todos?id=eq.1",
+        None,
+        &[("prefer", "return=minimal")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert!(body.contains("PGRST117"), "{body}");
+    assert!(
+        recorder.queries.lock().unwrap().is_empty(),
+        "the disabled method must not reach the session"
+    );
+    assert!(recorder.roles.lock().unwrap().is_empty());
+
+    // The other methods keep working. `OPTIONS` is answered by the CORS layer
+    // before the router (tower-http treats every OPTIONS as a preflight), so
+    // the real method gate is the 405 above.
+    let (status, _, _) = send(
+        state.clone(),
+        "PATCH",
+        "/main/todos?id=eq.1",
+        Some(r#"{"title":"b"}"#),
+        &[("prefer", "return=minimal")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // The OpenAPI document no longer advertises the disabled operation.
+    let (_, _, body) = send(state, "GET", "/main", None, &[]).await;
+    let document: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(document["paths"]["/TODOS"]["delete"].is_null());
+    assert!(document["paths"]["/TODOS"]["patch"].is_object());
+}
+
+#[tokio::test]
+async fn pre_request_runs_before_the_main_statement() {
+    let recorder = Recorder::default();
+    let state = state_with(
+        database(&recorder),
+        DbConfig {
+            schemas: vec!["API".to_string()],
+            anon_role: Some("anon".to_string()),
+            pre_request: Some("API.PRE_REQUEST".to_string()),
+            ..Default::default()
+        },
+    );
+
+    let (status, _, _) = send(state, "GET", "/main/todos", None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let queries = recorder.queries.lock().unwrap().clone();
+    assert_eq!(queries.len(), 2, "{queries:?}");
+    assert_eq!(
+        queries[0].sql, "BEGIN \"API\".\"PRE_REQUEST\"; END;",
+        "pre-request must run first"
+    );
+    assert!(queries[1].sql.starts_with("SELECT JSON_OBJECT("));
+}
+
+#[tokio::test]
+async fn a_trailing_slash_on_the_database_is_not_a_write_endpoint() {
+    let recorder = Recorder::default();
+    // `POST /main/` must never fall through to the OpenAPI handler as a write.
+    let (status, _, body) = send(
+        state(database(&recorder)),
+        "POST",
+        "/main/",
+        Some("{}"),
+        &[],
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert!(
+        status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED,
+        "{status} {body}"
+    );
+    assert!(recorder.queries.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn disabling_get_also_blocks_head_and_the_document() {
+    let recorder = Recorder::default();
+    let state = state_with(
+        database(&recorder),
+        DbConfig {
+            schemas: vec!["API".to_string()],
+            anon_role: Some("anon".to_string()),
+            disabled_methods: vec!["GET".to_string()],
+            ..Default::default()
+        },
+    );
+
+    for (method, uri, body) in [
+        ("GET", "/main/todos", None),
+        ("HEAD", "/main/todos", None),
+        // The gate sits before dispatch, so the OpenAPI document and `/rpc`
+        // are refused through the same setting.
+        ("GET", "/main", None),
+        ("GET", "/main/rpc/add_one?p_value=1", None),
+    ] {
+        let (status, _, _) = send(state.clone(), method, uri, body, &[]).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{method} {uri}");
+    }
+    assert!(recorder.queries.lock().unwrap().is_empty());
+
+    // POST is not disabled and still runs.
+    let (status, _, _) = send(
+        state,
+        "POST",
+        "/main/todos",
+        Some(r#"{"id":1}"#),
+        &[("prefer", "return=minimal")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+#[tokio::test]
 async fn post_returns_the_created_rows_and_a_location() {
     let recorder = Recorder::default();
     let (status, headers, body) = send(
         state(database(&recorder)),
         "POST",
-        "/todos",
+        "/main/todos",
         Some(r#"{"id":1,"title":"a"}"#),
         &[("prefer", "return=representation")],
     )
     .await;
 
     assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(headers.get(header::LOCATION).unwrap(), "/todos?id=eq.1");
+    assert_eq!(
+        headers.get(header::LOCATION).unwrap(),
+        "/main/todos?id=eq.1"
+    );
     assert_eq!(body, r#"[{"ID":1,"TITLE":"a"}]"#);
     assert_eq!(
         headers.get("preference-applied").unwrap(),
@@ -349,7 +498,7 @@ async fn post_of_several_rows_uses_insert_all() {
     let (status, headers, _) = send(
         state(database(&recorder)),
         "POST",
-        "/todos",
+        "/main/todos",
         Some(r#"[{"id":1},{"id":2}]"#),
         &[("prefer", "return=minimal")],
     )
@@ -357,7 +506,10 @@ async fn post_of_several_rows_uses_insert_all() {
 
     assert_eq!(status, StatusCode::CREATED);
     // The location comes from the first row that carried a primary key.
-    assert_eq!(headers.get(header::LOCATION).unwrap(), "/todos?id=eq.1");
+    assert_eq!(
+        headers.get(header::LOCATION).unwrap(),
+        "/main/todos?id=eq.1"
+    );
     let queries = recorder.queries.lock().unwrap().clone();
     assert_eq!(queries.len(), 1);
     assert!(
@@ -374,7 +526,7 @@ async fn post_of_an_empty_object_inserts_the_column_defaults() {
     let (status, _, _) = send(
         state(database(&recorder)),
         "POST",
-        "/todos",
+        "/main/todos",
         Some("{}"),
         &[("prefer", "return=minimal")],
     )
@@ -398,7 +550,7 @@ async fn upsert_rejects_rows_with_different_columns_under_missing_default() {
     let (status, _, body) = send(
         state(database(&recorder)),
         "POST",
-        "/todos",
+        "/main/todos",
         Some(r#"[{"id":1,"title":"a"},{"id":2}]"#),
         &[("prefer", "resolution=merge-duplicates")],
     )
@@ -415,7 +567,7 @@ async fn upsert_uses_merge() {
     let (status, _, _) = send(
         state(database(&recorder)),
         "POST",
-        "/todos",
+        "/main/todos",
         Some(r#"{"id":1,"title":"a"}"#),
         &[("prefer", "resolution=merge-duplicates")],
     )
@@ -437,7 +589,7 @@ async fn patch_targets_rowids_and_returns_the_updated_rows() {
     let (status, headers, body) = send(
         state(database(&recorder)),
         "PATCH",
-        "/todos?id=eq.1",
+        "/main/todos?id=eq.1",
         Some(r#"{"title":"b"}"#),
         &[("prefer", "return=representation")],
     )
@@ -470,7 +622,7 @@ async fn delete_with_minimal_representation_answers_204() {
     let (status, _, body) = send(
         state(database(&recorder)),
         "DELETE",
-        "/todos?id=eq.1",
+        "/main/todos?id=eq.1",
         None,
         &[],
     )
@@ -493,7 +645,7 @@ async fn delete_with_representation_reads_the_rows_first() {
     let (status, _, body) = send(
         state(database(&recorder)),
         "DELETE",
-        "/todos?id=eq.1",
+        "/main/todos?id=eq.1",
         None,
         &[("prefer", "return=representation")],
     )
@@ -517,7 +669,7 @@ async fn max_affected_is_enforced_before_the_commit() {
     let (status, _, body) = send(
         state(database(&recorder)),
         "PATCH",
-        "/todos",
+        "/main/todos",
         Some(r#"{"title":"b"}"#),
         &[("prefer", "handling=strict, max-affected=0")],
     )
@@ -535,7 +687,7 @@ async fn tx_rollback_rolls_the_transaction_back() {
     let (status, _, _) = send(
         state(database(&recorder)),
         "POST",
-        "/todos",
+        "/main/todos",
         Some(r#"{"id":1}"#),
         &[("prefer", "tx=rollback")],
     )
@@ -559,7 +711,7 @@ async fn jwt_role_and_claims_reach_the_session() {
     let (status, _, _) = send(
         state(database(&recorder)),
         "POST",
-        "/todos",
+        "/main/todos",
         Some(r#"{"id":1}"#),
         &[("authorization", &format!("Bearer {token}"))],
     )
@@ -596,8 +748,14 @@ async fn rpc_calls_functions_and_unwraps_the_result() {
     let mut database = database(&recorder);
     database.rows = vec![r#"{"v":2}"#.to_string()];
 
-    let (status, headers, body) =
-        send(state(database), "GET", "/rpc/add_one?p_value=1", None, &[]).await;
+    let (status, headers, body) = send(
+        state(database),
+        "GET",
+        "/main/rpc/add_one?p_value=1",
+        None,
+        &[],
+    )
+    .await;
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
@@ -620,7 +778,7 @@ async fn rpc_calls_procedures_with_a_json_body() {
     let (status, _, body) = send(
         state(database(&recorder)),
         "POST",
-        "/rpc/note",
+        "/main/rpc/note",
         Some(r#"{"p_text":"hello"}"#),
         &[],
     )
@@ -636,8 +794,14 @@ async fn rpc_calls_procedures_with_a_json_body() {
 #[tokio::test]
 async fn unknown_routines_are_reported() {
     let recorder = Recorder::default();
-    let (status, _, body) =
-        send(state(database(&recorder)), "GET", "/rpc/missing", None, &[]).await;
+    let (status, _, body) = send(
+        state(database(&recorder)),
+        "GET",
+        "/main/rpc/missing",
+        None,
+        &[],
+    )
+    .await;
 
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(body.contains("PGRST202"), "{body}");
@@ -649,7 +813,7 @@ async fn unsupported_methods_are_reported() {
     let (status, _, body) = send(
         state(database(&recorder)),
         "PUT",
-        "/todos",
+        "/main/todos",
         Some(r#"{"id":1}"#),
         &[],
     )

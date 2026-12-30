@@ -19,13 +19,17 @@ bytes = "1"
 
 # Serialization / values
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+# `arbitrary_precision` keeps large Oracle NUMBER values (up to 38 digits) exact
+# when a request body, RPC scalar result or script row passes through
+# `serde_json::Value`; without it they round-trip through f64.
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 
 # Auth
 jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 
 # CLI / config / logging
 clap = { version = "4", features = ["derive", "env"] }
+toml = { version = "0.9", features = ["preserve_order"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
 
@@ -36,11 +40,21 @@ thiserror = "2"
 
 # Oracle driver: pure Rust, no Oracle Client libraries required. It is optional
 # while the driver integration is being implemented (see docs/design.md).
-oracledb = { version = "26.0.0-beta.7", optional = true }
+# Pinned to the exact beta the vendored patch was built against; upstream betas
+# implement only the 11G/12C password verifiers, so a 10G-era account is
+# rejected with `password verifier type 0x939` even with a correct password.
+oracledb = { version = "=26.0.0-beta.6", optional = true, default-features = false }
 
 [features]
 default = []
 oracle = ["dep:oracledb"]
+
+# oracledb 26.0.0-beta.6 with legacy 10G (0x939) password-verifier support for
+# databases/users that only carry the old DES verifier (ported from dbear).
+# Drop this once an upstream oracledb release carries the patch.
+# See `vendor/oracledb/DBEAR_PATCHES.md`.
+[patch.crates-io]
+oracledb = { path = "vendor/oracledb" }
 
 [[bin]]
 name = "spike"

@@ -14,7 +14,7 @@ use orest::server::{AppState, router};
     about = "PostgREST-compatible REST API server for Oracle Database"
 )]
 struct Cli {
-    /// Path to the configuration file (PostgREST-style `key = value`).
+    /// Path to the configuration file (TOML).
     config: Option<PathBuf>,
 }
 
@@ -23,23 +23,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let config = AppConfig::load(cli.config.as_deref())?;
     init_tracing(&config.log_level);
+    orest::error::set_verbose_errors(config.verbose_errors);
 
     tracing::info!(
-        schemas = ?config.db.schemas,
-        connect_string = %config.db.connect_string,
+        databases = ?config.databases.iter().map(|db| db.name.as_str()).collect::<Vec<_>>(),
         "starting orest"
     );
 
     // The file path travels with the state so `POST /_reload` re-reads the same
     // file (and the environment on top of it).
     let state = AppState::start(config, cli.config.clone()).await;
-    let (host, port) = {
-        let generation = state.generation().await;
-        (
-            generation.config.server.host.clone(),
-            generation.config.server.port,
-        )
-    };
+    let host = state.server().host.clone();
+    let port = state.server().port;
 
     let address: SocketAddr = format!("{host}:{port}")
         .parse()
@@ -53,7 +48,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// With the `oracle` feature the server owns a connection pool and loads the
 fn init_tracing(level: &str) {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(format!("orest={level},tower_http={level}")));

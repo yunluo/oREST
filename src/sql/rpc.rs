@@ -13,7 +13,7 @@
 use crate::error::ApiError;
 use crate::schema::{ParamMode, Routine};
 use crate::sql::ident::quote;
-use crate::sql::{BindValue, SqlQuery};
+use crate::sql::{BindValue, JsonKind, RowAssembly, SqlQuery};
 
 /// Key of the wrapper document used to read a function result as JSON.
 pub const RESULT_KEY: &str = "v";
@@ -28,7 +28,11 @@ pub enum RpcCall {
     Call(SqlQuery),
 }
 
-pub fn build(routine: &Routine, args: &[(String, BindValue)]) -> Result<RpcCall, ApiError> {
+pub fn build(
+    routine: &Routine,
+    args: &[(String, BindValue)],
+    legacy: bool,
+) -> Result<RpcCall, ApiError> {
     check_supported(routine)?;
 
     let name = qualified_name(routine);
@@ -42,32 +46,70 @@ pub fn build(routine: &Routine, args: &[(String, BindValue)]) -> Result<RpcCall,
     let call = format!("{name}({})", placeholders.join(", "));
 
     if routine.is_procedure {
-        return Ok(RpcCall::Call(SqlQuery {
-            sql: format!("BEGIN {call}; END;"),
+        return Ok(RpcCall::Call(SqlQuery::plain(
+            format!("BEGIN {call}; END;"),
             binds,
-        }));
+        )));
     }
 
     let return_type = routine.return_type.as_deref().unwrap_or_default();
     if return_type.to_ascii_uppercase().contains("JSON") {
         // The function already produces JSON text; it is the response body.
         return Ok(RpcCall::Query {
-            query: SqlQuery {
-                sql: format!("SELECT {call} AS \"pgrst_json\" FROM DUAL"),
-                binds,
-            },
+            query: SqlQuery::plain(format!("SELECT {call} AS \"pgrst_json\" FROM DUAL"), binds),
             wrapped: false,
         });
     }
+    if legacy {
+        // No `JSON_OBJECT`: the scalar result is selected plainly and the
+        // fetch layer wraps it into the same one-key document.
+        let kind = if return_type_is_numeric(return_type) {
+            JsonKind::Number
+        } else {
+            JsonKind::Text
+        };
+        return Ok(RpcCall::Query {
+            query: SqlQuery {
+                sql: format!("SELECT {call} AS \"V\" FROM DUAL"),
+                binds,
+                assembly: Some(RowAssembly {
+                    keys: vec![(RESULT_KEY.to_string(), kind)],
+                    total: false,
+                    nulls_stripped: false,
+                }),
+            },
+            wrapped: true,
+        });
+    }
     Ok(RpcCall::Query {
-        query: SqlQuery {
-            sql: format!(
+        query: SqlQuery::plain(
+            format!(
                 "SELECT JSON_OBJECT('{RESULT_KEY}' VALUE {call} RETURNING CLOB) AS \"pgrst_json\" FROM DUAL"
             ),
             binds,
-        },
+        ),
         wrapped: true,
     })
+}
+
+/// Whether a declared return type reaches the response as a JSON number.
+fn return_type_is_numeric(return_type: &str) -> bool {
+    matches!(
+        return_type.trim().to_ascii_uppercase().as_str(),
+        "NUMBER"
+            | "INTEGER"
+            | "INT"
+            | "SMALLINT"
+            | "FLOAT"
+            | "REAL"
+            | "DOUBLE PRECISION"
+            | "BINARY_INTEGER"
+            | "BINARY_FLOAT"
+            | "BINARY_DOUBLE"
+            | "DECIMAL"
+            | "NUMERIC"
+            | "PLS_INTEGER"
+    )
 }
 
 /// Rejects routines the driver cannot read back: `OUT` binds and ref cursors.
@@ -82,7 +124,10 @@ fn check_supported(routine: &Routine) -> Result<(), ApiError> {
         ));
     }
     let return_type = routine.return_type.as_deref().unwrap_or_default();
-    if return_type.to_ascii_uppercase().contains("REFCURSOR") {
+    let upper = return_type.to_ascii_uppercase();
+    // Oracle's data dictionary spells the type `REF CURSOR` (with a space),
+    // while PL/SQL code writes `SYS_REFCURSOR`.
+    if upper.contains("REFCURSOR") || upper.contains("REF CURSOR") {
         return Err(ApiError::not_implemented(
             "routines returning SYS_REFCURSOR are not supported yet",
         ));
@@ -102,12 +147,26 @@ fn qualified_name(routine: &Routine) -> String {
 /// Turns named arguments into the positional list Oracle expects. Parameters
 /// without a value are only allowed at the end, which matches how the
 /// functions are declared with defaults.
+///
+/// An empty argument name marks the request body of a non-JSON (or scalar
+/// JSON) call; it binds to the routine's single input parameter, which is how
+/// `text/plain` / `application/octet-stream` calls work.
 fn positional_arguments(
     routine: &Routine,
     args: &[(String, BindValue)],
 ) -> Result<Vec<(String, BindValue)>, ApiError> {
     let mut resolved: Vec<Option<BindValue>> = vec![None; routine.params.len()];
     for (name, value) in args {
+        if name.is_empty() {
+            if routine.params.len() != 1 {
+                return Err(ApiError::no_rpc(
+                    &routine.schema,
+                    &format!("{} with an unnamed body parameter", routine.url_name()),
+                ));
+            }
+            resolved[0] = Some(value.clone());
+            continue;
+        }
         let index = routine
             .params
             .iter()
@@ -171,7 +230,7 @@ mod tests {
 
     #[test]
     fn scalar_functions_are_wrapped_for_json_unwrapping() {
-        let call = build(&routine(Some("NUMBER"), false), &args("2")).unwrap();
+        let call = build(&routine(Some("NUMBER"), false), &args("2"), false).unwrap();
         match call {
             RpcCall::Query { query, wrapped } => {
                 assert!(wrapped);
@@ -186,8 +245,26 @@ mod tests {
     }
 
     #[test]
+    fn legacy_servers_select_the_scalar_with_an_assembly() {
+        let call = build(&routine(Some("NUMBER"), false), &args("2"), true).unwrap();
+        match call {
+            RpcCall::Query { query, wrapped } => {
+                assert!(wrapped);
+                assert!(!query.sql.contains("JSON_OBJECT"), "{}", query.sql);
+                assert_eq!(
+                    query.sql,
+                    "SELECT \"API\".\"ADD_ONE\"(:1) AS \"V\" FROM DUAL"
+                );
+                let assembly = query.assembly.expect("an assembly");
+                assert_eq!(assembly.keys, vec![("v".to_string(), JsonKind::Number)]);
+            }
+            RpcCall::Call(_) => panic!("expected a query"),
+        }
+    }
+
+    #[test]
     fn json_functions_are_returned_verbatim() {
-        let call = build(&routine(Some("JSON"), false), &args("2")).unwrap();
+        let call = build(&routine(Some("JSON"), false), &args("2"), false).unwrap();
         match call {
             RpcCall::Query { query, wrapped } => {
                 assert!(!wrapped);
@@ -204,7 +281,7 @@ mod tests {
     fn packaged_routines_use_package_qualified_names() {
         let mut routine = routine(Some("NUMBER"), false);
         routine.package = Some("MATH".to_string());
-        let call = build(&routine, &args("1")).unwrap();
+        let call = build(&routine, &args("1"), false).unwrap();
         match call {
             RpcCall::Query { query, .. } => {
                 assert!(query.sql.contains("\"API\".\"MATH\".\"ADD_ONE\"(:1)"));
@@ -215,7 +292,7 @@ mod tests {
 
     #[test]
     fn procedures_become_anonymous_blocks() {
-        let call = build(&routine(None, true), &args("1")).unwrap();
+        let call = build(&routine(None, true), &args("1"), false).unwrap();
         match call {
             RpcCall::Call(query) => {
                 assert_eq!(query.sql, "BEGIN \"API\".\"ADD_ONE\"(:1); END;");
@@ -228,11 +305,14 @@ mod tests {
     fn refcursors_and_out_parameters_are_reported() {
         let mut cursor = routine(Some("SYS_REFCURSOR"), false);
         cursor.name = "LIST".to_string();
-        assert_eq!(build(&cursor, &[]).unwrap_err().code, "PGRST127");
+        assert_eq!(build(&cursor, &[], false).unwrap_err().code, "PGRST127");
 
         let mut with_out = routine(Some("NUMBER"), true);
         with_out.params[0].mode = ParamMode::Out;
-        assert_eq!(build(&with_out, &args("1")).unwrap_err().code, "PGRST127");
+        assert_eq!(
+            build(&with_out, &args("1"), false).unwrap_err().code,
+            "PGRST127"
+        );
     }
 
     #[test]
@@ -240,9 +320,49 @@ mod tests {
         let err = build(
             &routine(Some("NUMBER"), false),
             &[("nope".to_string(), BindValue::Number("1".to_string()))],
+            false,
         )
         .unwrap_err();
         assert_eq!(err.code, "PGRST202");
+    }
+
+    #[test]
+    fn an_unnamed_body_binds_to_the_single_parameter() {
+        let call = build(
+            &routine(Some("VARCHAR2"), false),
+            &[(String::new(), BindValue::Text("hello".to_string()))],
+            false,
+        )
+        .unwrap();
+        match call {
+            RpcCall::Query { query, .. } => {
+                assert_eq!(query.binds, vec![BindValue::Text("hello".to_string())]);
+            }
+            RpcCall::Call(_) => panic!("expected a query"),
+        }
+
+        // A routine with more than one parameter cannot take an unnamed body.
+        let mut two_params = routine(Some("NUMBER"), false);
+        two_params.params.push(RoutineParam {
+            name: "P_OTHER".to_string(),
+            type_name: "NUMBER".to_string(),
+            mode: ParamMode::In,
+            position: 2,
+        });
+        let err = build(
+            &two_params,
+            &[(String::new(), BindValue::Number("1".to_string()))],
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "PGRST202");
+    }
+
+    #[test]
+    fn ref_cursor_spelling_with_a_space_is_also_recognised() {
+        let mut cursor = routine(Some("REF CURSOR"), false);
+        cursor.name = "LIST".to_string();
+        assert_eq!(build(&cursor, &[], false).unwrap_err().code, "PGRST127");
     }
 
     #[test]
@@ -257,6 +377,7 @@ mod tests {
         let err = build(
             &routine,
             &[("p_other".to_string(), BindValue::Number("1".to_string()))],
+            false,
         )
         .unwrap_err();
         assert_eq!(err.code, "PGRST202");

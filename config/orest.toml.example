@@ -1,0 +1,93 @@
+# oREST 配置文件示例（TOML 格式）
+# 用法: orest.exe config\orest.toml
+#
+# 每个数据库都是 [db.<名称>] 段，配置完整、互相独立、没有默认库：
+# 所有访问都带库名前缀（`/<库名>/<表名>`），`GET /<库名>` 返回该库的 OpenAPI 文档。
+# 环境变量（PGRST_* / OREST_*）只覆盖进程级组与第一个声明的库（见文件末尾说明）。
+
+# 顶层键（必须在任何段之前）
+log-level = "info"
+# verbose-errors = true
+
+# ─── 数据库 main（任意名称，URL 前缀 /main）───
+[db.main]
+# Oracle EZConnect 或 TNS 别名都可；密码支持百分号转义
+uri = "oracle://api:secret@dbhost:1521/orclpdb"
+# 对外暴露的 schema（Oracle 的 owner），第一个为默认 schema；不写则为用户名大写
+schemas = ["API"]
+# 未携带 JWT 时使用的角色（需直接授予连接用户且为非默认角色）
+anon-role = "anon"
+
+# 连接池（与 PostgREST 的 db-pool* 对齐）
+pool = 10
+pool-min = 1
+# 等待空闲连接的秒数，超时返回 PGRST003；0 表示一直等
+# pool-acquisition-timeout = 10
+# 连接在池中的最长寿命（秒）；0 表示不回收
+# pool-max-lifetime = 1800
+# 池空闲多久（秒）后替换整代连接；0 表示不回收
+# pool-max-idletime = 30
+
+# 单次读取的最大行数（不设置表示不限制）
+# max-rows = 1000
+
+# 禁用的 HTTP 方法（库级）。被禁的方法在任何处理之前直接返回 405（PGRST117），
+# 也不会再出现在该库的 OpenAPI 文档里。可选值 get/head/post/patch/put/delete，
+# OPTIONS 不可禁用（它只服务 CORS 预检）。环境变量 PGRST_DB_DISABLED_METHODS
+# （逗号分隔）作用于第一个声明的库
+# disabled-methods = ["delete"]
+
+# 标识符大小写：目前只接受 preserve（按数据字典拼写输出）；lower 被解析但尚未生效
+identifier-case = "preserve"
+
+# 每请求把 JWT claims 写入 SYS_CONTEXT('OREST', ...)；打开前必须先执行
+# CREATE CONTEXT OREST USING <schema>.<procedure>
+# jwt-context = true
+
+# 每请求执行一次的 PL/SQL 过程，等价于 PostgREST 的 db-pre-request
+# pre-request = "API.PRE_REQUEST"
+
+# ─── 更多数据库：再加 [db.<名称>] 段即可，每库独立连接池/方言 ───
+# [db.legacy]
+# uri = "oracle://scott:tiger@oldhost:1521/LEGACY"   # 10g 老库与 19c 新库同进程共存
+# schemas = ["MES"]
+# pool = 5
+
+# ─── JWT（进程级）───
+[jwt]
+# HS256 密钥；留空则只能匿名访问（有 token 时返回 PGRST300）
+secret = "REPLACE_WITH_A_LONG_RANDOM_SECRET"
+# aud = "orest"
+# role-claim-key = "role"
+
+# ─── HTTP 服务（进程级）───
+[server]
+host = "127.0.0.1"
+port = 3000
+# 为空表示允许所有来源（PostgREST 默认行为）。TOML 里必须写数组；
+# 环境变量 PGRST_SERVER_CORS_ALLOWED_ORIGINS 用逗号分隔
+# cors-allowed-origins = ["https://app.example.com"]
+# 根路径 OpenAPI：follow-privileges | ignore-privileges | disabled
+# openapi-mode = "follow-privileges"
+# POST /_reload 的共享密钥（请求头 X-OREST-Reload-Token）。
+# 不设置时该端点不存在。用于在配置、schema cache、查询脚本变更后重建并原子切换。
+# reload-token = "REPLACE_WITH_A_RANDOM_TOKEN"
+
+# ─── 自定义只读查询脚本（GET /<库名>/_QUERIES/{location}/{name}）───
+[queries]
+# 脚本一律是磁盘上的 .read.sql 文件：path/<location>/<name>.read.sql。
+# 不设置 path 时该功能关闭。
+# path = "./queries"
+# scripts = ["reports/*", "ops/health"]
+# 打开后默认拒绝：只有列出的脚本可执行（* 匹配任意段）。
+# 需要 jwt.secret；没有时整个查询脚本功能直接禁用（fail close）。
+# restrict = true
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 环境变量（PGRST_* / OREST_*）：
+# * 进程级组：PGRST_JWT_SECRET、PGRST_SERVER_PORT、PGRST_QUERIES_PATH、
+#   PGRST_LOG_LEVEL……（覆盖对应 [jwt]/[server]/[queries] 键）
+# * 数据库：PGRST_DB_URI、PGRST_DB_POOL、PGRST_DB_SCHEMAS……覆盖**第一个声明
+#   的库**；配置文件完全没写 [db.<名称>] 段时，这些变量会凭空创建一个叫
+#   main 的库（纯环境变量部署，容器场景常见）。
+# * 不存在 per-数据库的环境变量：命名库只能来自配置文件。

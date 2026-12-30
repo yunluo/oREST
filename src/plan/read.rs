@@ -14,7 +14,7 @@ use crate::query::{
     AggregateFunction, EmbedPath, JoinType, JsonOperation, LogicNode, LogicTree, OpExpr,
     OrderDirection, OrderNulls, SelectItem,
 };
-use crate::schema::{Cardinality, Column, Relation, Relationship, SchemaCache};
+use crate::schema::{Cardinality, Column, ColumnType, Relation, Relationship, SchemaCache};
 
 #[derive(Debug, Clone)]
 pub struct PlanColumn {
@@ -29,6 +29,9 @@ pub struct PlanColumn {
     pub from: Option<String>,
     /// Key of the column in the JSON output.
     pub output_name: String,
+    /// The value reaches JSON as a number (`NUMBER`/`INTEGER`, or a numeric
+    /// `cast=`). Used by the legacy assembly, which builds the document itself.
+    pub numeric: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +116,9 @@ pub struct ReadPlan {
     pub count: Option<CountKind>,
     /// `nulls=stripped` media type parameter: emit `ABSENT ON NULL`.
     pub nulls_stripped: bool,
+    /// Server predates `OFFSET`/`FETCH` (Oracle < 12.1): pagination wraps the
+    /// statement in a `ROWNUM` window instead.
+    pub legacy: bool,
 }
 
 impl ReadPlan {
@@ -197,6 +203,7 @@ impl Builder<'_> {
             range,
             count,
             nulls_stripped,
+            legacy: self.cache.legacy(),
         };
 
         if items.is_empty() {
@@ -218,6 +225,7 @@ impl Builder<'_> {
                                         .alias
                                         .clone()
                                         .unwrap_or_else(|| "count".to_string()),
+                                    numeric: true,
                                 });
                                 continue;
                             }
@@ -433,6 +441,7 @@ fn columns_of(relation: &Relation, from: Option<&str>) -> Vec<PlanColumn> {
             aggregate_cast: None,
             from: from.map(str::to_string),
             output_name: column.name.clone(),
+            numeric: matches!(column.data_type, ColumnType::Number | ColumnType::Integer),
         })
         .collect()
 }
@@ -456,6 +465,7 @@ fn resolved_field(
         aggregate_cast: field.aggregate_cast.clone(),
         from: from.map(str::to_string),
         output_name: field.alias.clone().unwrap_or(default_output),
+        numeric: matches!(column.data_type, ColumnType::Number | ColumnType::Integer),
     })
 }
 
@@ -523,6 +533,7 @@ mod tests {
             type_name: "VARCHAR2".to_string(),
             nullable: true,
             position: 1,
+            virtual_column: false,
         }
     }
 

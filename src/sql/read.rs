@@ -43,7 +43,7 @@ use crate::query::{
 };
 use crate::schema::{Cardinality, Relationship};
 use crate::sql::ident::{self, quote};
-use crate::sql::{BindValue, SqlQuery};
+use crate::sql::{BindValue, JsonKind, RowAssembly, SqlQuery};
 
 const ALIAS: &str = "t";
 pub const JSON_COLUMN: &str = "pgrst_json";
@@ -70,6 +70,7 @@ pub fn build_read(plan: &ReadPlan) -> Result<SqlQuery, ApiError> {
     Ok(SqlQuery {
         sql,
         binds: builder.binds,
+        assembly: builder.assembly,
     })
 }
 
@@ -80,6 +81,7 @@ pub fn build_read_with_rowids(plan: &ReadPlan, rowids: &[String]) -> Result<SqlQ
     Ok(SqlQuery {
         sql,
         binds: builder.binds,
+        assembly: builder.assembly,
     })
 }
 
@@ -101,6 +103,7 @@ pub fn build_read_with_keys(
     Ok(SqlQuery {
         sql,
         binds: builder.binds,
+        assembly: builder.assembly,
     })
 }
 
@@ -119,17 +122,17 @@ pub fn build_rowids(plan: &ReadPlan) -> Result<SqlQuery, ApiError> {
     if !conditions.is_empty() {
         let _ = write!(sql, " WHERE {}", conditions.join(" AND "));
     }
-    append_order(&mut sql, plan, ALIAS);
+    append_order(&mut sql, plan, ALIAS)?;
     append_page(&mut sql, plan);
-    Ok(SqlQuery {
-        sql,
-        binds: builder.binds,
-    })
+    Ok(SqlQuery::plain(sql, builder.binds))
 }
 
-fn append_order(sql: &mut String, plan: &ReadPlan, alias: &str) {
+fn append_order(sql: &mut String, plan: &ReadPlan, alias: &str) -> Result<(), ApiError> {
     if plan.order.is_empty() {
-        return;
+        return Ok(());
+    }
+    if plan.legacy && plan.order.iter().any(|term| !term.json_path.is_empty()) {
+        return Err(legacy_needed("ordering by a JSON path"));
     }
     let terms: Vec<String> = plan
         .order
@@ -137,10 +140,36 @@ fn append_order(sql: &mut String, plan: &ReadPlan, alias: &str) {
         .map(|term| order_term(term, alias))
         .collect();
     let _ = write!(sql, " ORDER BY {}", terms.join(", "));
+    Ok(())
 }
 
 fn append_page(sql: &mut String, plan: &ReadPlan) {
     if plan.range.limit == Some(0) || (plan.range.offset == 0 && plan.range.limit.is_none()) {
+        return;
+    }
+    if plan.legacy {
+        // Pre-12.1 Oracle has no `OFFSET`/`FETCH`; number the ordered rows and
+        // keep the window in a wrap. The extra `OREST_RN` column is trailing,
+        // and the fetch path finds `pgrst_json` by name, so it is ignored.
+        let mut numbered =
+            format!("SELECT orest_i.*, ROWNUM AS \"OREST_RN\" FROM (\n{sql}\n) orest_i");
+        if let Some(limit) = plan.range.limit {
+            let _ = write!(
+                numbered,
+                " WHERE ROWNUM <= {}",
+                plan.range.offset.saturating_add(limit)
+            );
+        }
+        if plan.range.offset > 0 {
+            sql.clear();
+            let _ = write!(
+                sql,
+                "SELECT * FROM (\n{numbered}\n) WHERE \"OREST_RN\" > {}",
+                plan.range.offset
+            );
+        } else {
+            *sql = numbered;
+        }
         return;
     }
     let _ = write!(sql, " OFFSET {} ROWS", plan.range.offset);
@@ -178,6 +207,11 @@ fn order_term(term: &ResolvedOrder, alias: &str) -> String {
 struct Builder {
     binds: Vec<BindValue>,
     next_alias: usize,
+    /// Set by the legacy projection: the plain output columns the fetch layer
+    /// assembles into JSON documents.
+    assembly: Option<RowAssembly>,
+    /// Mirrors the current plan's `legacy` flag for the rendering helpers.
+    legacy: bool,
 }
 
 impl Builder {
@@ -192,6 +226,10 @@ impl Builder {
     }
 
     fn render(&mut self, plan: &ReadPlan, alias: &str, extra: &Extra) -> Result<String, ApiError> {
+        self.legacy = plan.legacy;
+        if plan.legacy {
+            return self.render_legacy(plan, alias, extra);
+        }
         let json = self.json_object(plan, alias)?;
         let mut sql = format!("SELECT {json} AS {}", quote(JSON_COLUMN));
         if plan.count.is_some() {
@@ -224,11 +262,72 @@ impl Builder {
         // Ordering a pure aggregate row makes no sense (and Oracle rejects it
         // when the column is neither grouped nor aggregated).
         if !is_aggregate_only(plan) {
-            append_order(&mut sql, plan, alias);
+            append_order(&mut sql, plan, alias)?;
         }
         if !matches!(extra, Extra::Rowids(_)) {
             append_page(&mut sql, plan);
         }
+        Ok(sql)
+    }
+
+    /// The pre-12.2 projection: plain columns selected by name, with the JSON
+    /// document assembled by the fetch layer (`SqlQuery::assembly`).
+    fn render_legacy(
+        &mut self,
+        plan: &ReadPlan,
+        alias: &str,
+        extra: &Extra,
+    ) -> Result<String, ApiError> {
+        if !plan.embeds.is_empty() {
+            return Err(legacy_needed("embedded resources"));
+        }
+        if !plan.joins.is_empty() {
+            return Err(legacy_needed("a spread select over joined tables"));
+        }
+        let mut projections = Vec::with_capacity(plan.columns.len());
+        let mut keys = Vec::with_capacity(plan.columns.len());
+        for column in &plan.columns {
+            let expr = self.column_expr(alias, column)?;
+            keys.push((column.output_name.clone(), column_kind(column)));
+            projections.push(format!("{expr} AS {}", quote(&column.output_name)));
+        }
+        if projections.is_empty() {
+            return Err(ApiError::not_implemented("the select list is empty"));
+        }
+        let mut sql = format!("SELECT {}", projections.join(", "));
+        if plan.count.is_some() {
+            let _ = write!(sql, ", COUNT(*) OVER () AS {}", quote(TOTAL_COLUMN));
+        }
+        let _ = write!(
+            sql,
+            " FROM {} {alias}",
+            ident::qualified(&plan.schema, &plan.relation)
+        );
+
+        let group_by = self.group_by(plan, alias)?;
+        let mut conditions = self.conditions(plan, alias, extra)?;
+        if plan.range.limit == Some(0) {
+            conditions.push("1 = 0".to_string());
+        }
+        if !conditions.is_empty() {
+            let _ = write!(sql, " WHERE {}", conditions.join(" AND "));
+        }
+        if let Some(group_by) = group_by {
+            let _ = write!(sql, " GROUP BY {group_by}");
+        }
+
+        if !is_aggregate_only(plan) {
+            append_order(&mut sql, plan, alias)?;
+        }
+        if !matches!(extra, Extra::Rowids(_)) {
+            append_page(&mut sql, plan);
+        }
+
+        self.assembly = Some(RowAssembly {
+            keys,
+            total: plan.count.is_some(),
+            nulls_stripped: plan.nulls_stripped,
+        });
         Ok(sql)
     }
 
@@ -262,10 +361,12 @@ impl Builder {
     fn json_object(&mut self, plan: &ReadPlan, alias: &str) -> Result<String, ApiError> {
         let mut pairs = Vec::with_capacity(plan.columns.len() + plan.embeds.len());
         for column in &plan.columns {
+            let (expr, format_json) = self.column_expr_with_format(alias, column)?;
             pairs.push(format!(
-                "'{}' VALUE {}",
+                "'{}' VALUE {}{}",
                 escape_key(&column.output_name),
-                self.column_expr(alias, column)?
+                expr,
+                if format_json { " FORMAT JSON" } else { "" }
             ));
         }
         for embed in &plan.embeds {
@@ -302,15 +403,22 @@ impl Builder {
                     &Extra::Correlation(correlation.clone()),
                 )?;
                 let aggregate_alias = self.alias("a");
+                // `pgrst_json` is a plain CLOB column of the inline view, not
+                // a JSON generation function, so Oracle would quote it as a
+                // string unless told `FORMAT JSON`. The outer `JSON_QUERY`
+                // needs `RETURNING CLOB`: its default VARCHAR2(4000) silently
+                // returns NULL for larger arrays.
                 Ok(format!(
-                    "JSON_QUERY(NVL((SELECT JSON_ARRAYAGG({aggregate_alias}.{} RETURNING CLOB) FROM ({sub}) {aggregate_alias}), TO_CLOB('[]')), '$')",
+                    "JSON_QUERY(NVL((SELECT JSON_ARRAYAGG({aggregate_alias}.{} FORMAT JSON RETURNING CLOB) FROM ({sub}) {aggregate_alias}), TO_CLOB('[]')), '$' RETURNING CLOB)",
                     quote(JSON_COLUMN)
                 ))
             }
             _ => {
                 correlation.push("ROWNUM = 1".to_string());
                 let sub = self.render(embed, &child_alias, &Extra::Correlation(correlation))?;
-                Ok(format!("JSON_QUERY(({sub}), '$')"))
+                // JSON_QUERY defaults to VARCHAR2(4000) and returns NULL when
+                // the document is larger; RETURNING CLOB keeps the whole object.
+                Ok(format!("JSON_QUERY(({sub}), '$' RETURNING CLOB)"))
             }
         }
     }
@@ -438,10 +546,21 @@ impl Builder {
 
     /// The SQL expression for one column, without the JSON key.
     fn column_expr(&mut self, alias: &str, column: &PlanColumn) -> Result<String, ApiError> {
+        self.column_expr_with_format(alias, column)
+            .map(|(expr, _)| expr)
+    }
+
+    /// The SQL expression of one column plus whether it is raw JSON text that
+    /// the surrounding `JSON_OBJECT` has to embed with `FORMAT JSON`.
+    fn column_expr_with_format(
+        &mut self,
+        alias: &str,
+        column: &PlanColumn,
+    ) -> Result<(String, bool), ApiError> {
         let from = column.from.as_deref().unwrap_or(alias);
         let is_star = column.column.as_deref().is_none_or(|name| name == "*");
         if column.aggregate == Some(AggregateFunction::Count) && is_star {
-            return Ok("COUNT(*)".to_string());
+            return Ok(("COUNT(*)".to_string(), false));
         }
         let Some(name) = column.column.as_deref().filter(|name| *name != "*") else {
             return Err(ApiError::not_implemented(
@@ -450,8 +569,22 @@ impl Builder {
         };
 
         let mut expr = format!("{from}.{}", quote(name));
+        let mut format_json = false;
         if !column.json_path.is_empty() {
-            expr = render_json_path(expr, &column.json_path);
+            if self.legacy {
+                return Err(legacy_needed("a JSON path in the select list"));
+            }
+            // A cast or an aggregate needs a scalar, so the path is extracted
+            // as text (`JSON_VALUE` returns VARCHAR2, which `CAST` accepts and
+            // which aggregates can sort/compare). A bare `->` path keeps the
+            // JSON value: it goes through `JSON_QUERY ... WITH WRAPPER` so
+            // scalars do not turn into NULL, and is embedded with `FORMAT JSON`.
+            let wants_text = column.cast.is_some()
+                || column.aggregate.is_some()
+                || column.aggregate_cast.is_some();
+            expr = render_json_path_with(expr, &column.json_path, wants_text);
+            format_json =
+                !wants_text && matches!(column.json_path.last(), Some(JsonOperation::Arrow(_)));
         }
         if let Some(cast) = &column.cast {
             expr = format!("CAST({expr} AS {})", cast_type(cast)?);
@@ -461,12 +594,13 @@ impl Builder {
         }
         if let Some(cast) = &column.aggregate_cast {
             expr = format!("CAST({expr} AS {})", cast_type(cast)?);
+            format_json = false;
         }
-        Ok(expr)
+        Ok((expr, format_json))
     }
 
     fn filter(&mut self, alias: &str, filter: &ResolvedFilter) -> Result<String, ApiError> {
-        let column = self.target(alias, &filter.column, &filter.json_path);
+        let column = self.target(alias, &filter.column, &filter.json_path)?;
         self.op_expr(&column, &filter.op)
     }
 
@@ -474,13 +608,20 @@ impl Builder {
     ///
     /// Filtering and ordering always extract *text* (`JSON_VALUE`), because the
     /// `CLOB` that `JSON_QUERY` returns cannot be compared or sorted by Oracle.
-    fn target(&self, alias: &str, column: &str, json_path: &[JsonOperation]) -> String {
+    fn target(
+        &self,
+        alias: &str,
+        column: &str,
+        json_path: &[JsonOperation],
+    ) -> Result<String, ApiError> {
         let expr = format!("{alias}.{}", quote(column));
         if json_path.is_empty() {
-            expr
-        } else {
-            render_json_path_with(expr, json_path, true)
+            return Ok(expr);
         }
+        if self.legacy {
+            return Err(legacy_needed("a JSON path in a filter"));
+        }
+        Ok(render_json_path_with(expr, json_path, true))
     }
 
     fn op_expr(&mut self, column: &str, op: &OpExpr) -> Result<String, ApiError> {
@@ -597,7 +738,7 @@ impl Builder {
                     json_path,
                     op,
                 } => {
-                    let column = self.target(alias, column, json_path);
+                    let column = self.target(alias, column, json_path)?;
                     parts.push(self.op_expr(&column, op)?);
                 }
                 ResolvedLogicNode::Tree(inner) => parts.push(self.logic_tree(alias, inner)?),
@@ -619,6 +760,53 @@ impl Builder {
 fn is_aggregate_only(plan: &ReadPlan) -> bool {
     plan.columns.iter().any(|column| column.aggregate.is_some())
         && plan.columns.iter().all(|column| column.aggregate.is_some())
+}
+
+/// A clean 501 naming the feature that needs Oracle 12.2+ JSON support, so a
+/// legacy server reports what is missing instead of an ORA-00904.
+fn legacy_needed(feature: &str) -> ApiError {
+    ApiError::not_implemented(format!("{feature} needs Oracle 12.2+ JSON support"))
+}
+
+/// Whether an assembled value is quoted: aggregates that produce numbers and
+/// numeric columns stay bare, everything else is a string.
+fn column_kind(column: &PlanColumn) -> JsonKind {
+    if let Some(cast) = column.cast.as_deref().or(column.aggregate_cast.as_deref()) {
+        return if is_numeric_cast(cast) {
+            JsonKind::Number
+        } else {
+            JsonKind::Text
+        };
+    }
+    match column.aggregate {
+        Some(AggregateFunction::Count | AggregateFunction::Sum | AggregateFunction::Avg) => {
+            JsonKind::Number
+        }
+        _ if column.numeric => JsonKind::Number,
+        _ => JsonKind::Text,
+    }
+}
+
+/// The `cast=` tokens that change a value into a JSON number (mirroring
+/// [`cast_type`]'s `NUMBER` targets).
+fn is_numeric_cast(cast: &str) -> bool {
+    matches!(
+        cast.trim().to_ascii_lowercase().as_str(),
+        "int"
+            | "int2"
+            | "int4"
+            | "int8"
+            | "integer"
+            | "smallint"
+            | "bigint"
+            | "numeric"
+            | "decimal"
+            | "real"
+            | "float"
+            | "float4"
+            | "float8"
+            | "double precision"
+    )
 }
 
 fn aggregate_sql(function: &AggregateFunction) -> &'static str {
@@ -688,39 +876,44 @@ fn cast_type(cast: &str) -> Result<String, ApiError> {
     Ok(mapped)
 }
 
-fn render_json_path(expr: String, path: &[JsonOperation]) -> String {
-    render_json_path_with(expr, path, false)
-}
-
 /// Renders a JSON path over `expr`.
 ///
-/// `JSON_VALUE` extracts a scalar as text, `JSON_QUERY` keeps a nested JSON
-/// document (as a `CLOB`), so the last operator decides which one is used -
-/// unless `force_text` is set, which the comparison and sorting contexts need.
+/// `JSON_VALUE` extracts a scalar as text, `JSON_QUERY` keeps a JSON value, so
+/// the last operator decides which one is used - unless `force_text` is set,
+/// which the comparison, sorting and cast contexts need.
+///
+/// In the select list both functions use `RETURNING CLOB`: without it they
+/// default to `VARCHAR2(4000)` and silently return NULL for larger values.
+/// In comparison/sorting contexts (`force_text`) the default type is kept
+/// because Oracle cannot compare or sort CLOBs.
+///
+/// For a `->` path (`JSON_QUERY`) a scalar match is special: `JSON_QUERY`
+/// without a wrapper returns NULL for scalars (with the default NULL ON
+/// ERROR), which would turn `select=data->name` into `null` whenever `name` is
+/// a string or number. The path is therefore queried `WITH WRAPPER` (so both
+/// scalars and objects come back as `[...]`) and the outer brackets are
+/// stripped; the caller embeds the result with `FORMAT JSON` in `JSON_OBJECT`.
 fn render_json_path_with(expr: String, path: &[JsonOperation], force_text: bool) -> String {
     if path.is_empty() {
         return expr;
     }
     let mut json_path = String::from("$");
-    let mut as_text = false;
     for operation in path {
-        match operation {
-            JsonOperation::Arrow(operand) => {
-                json_path.push_str(&operand_path(operand));
-                as_text = false;
-            }
-            JsonOperation::DoubleArrow(operand) => {
-                json_path.push_str(&operand_path(operand));
-                as_text = true;
-            }
-        }
+        let operand = match operation {
+            JsonOperation::Arrow(operand) | JsonOperation::DoubleArrow(operand) => operand,
+        };
+        json_path.push_str(&operand_path(operand));
     }
-    let function = if force_text || as_text {
-        "JSON_VALUE"
+    let json_path = json_path.replace('\'', "''");
+    let as_text = matches!(path.last(), Some(JsonOperation::DoubleArrow(_)));
+    if force_text {
+        format!("JSON_VALUE({expr}, '{json_path}')")
+    } else if as_text {
+        format!("JSON_VALUE({expr}, '{json_path}' RETURNING CLOB)")
     } else {
-        "JSON_QUERY"
-    };
-    format!("{function}({expr}, '{}')", json_path.replace('\'', "''"))
+        let wrapped = format!("JSON_QUERY({expr}, '{json_path}' RETURNING CLOB WITH WRAPPER)");
+        format!("SUBSTR({wrapped}, 2, LENGTH({wrapped}) - 2)")
+    }
 }
 
 fn operand_path(operand: &JsonOperand) -> String {
@@ -777,6 +970,7 @@ mod tests {
             range: RangeQuery::all(),
             count: None,
             nulls_stripped: false,
+            legacy: false,
         }
     }
 
@@ -789,6 +983,7 @@ mod tests {
             aggregate_cast: None,
             from: None,
             output_name: name.to_string(),
+            numeric: false,
         }
     }
 
@@ -922,13 +1117,61 @@ mod tests {
             aggregate_cast: None,
             from: None,
             output_name: "b".to_string(),
+            numeric: false,
         }]);
         let built = build_read(&read).unwrap();
         assert!(
             built
                 .sql
-                .contains("'b' VALUE JSON_VALUE(t.\"DATA\", '$.a.b')")
+                .contains("'b' VALUE JSON_VALUE(t.\"DATA\", '$.a.b' RETURNING CLOB)"),
+            "{}",
+            built.sql
         );
+    }
+
+    #[test]
+    fn renders_json_value_paths_as_json() {
+        let read = plan(vec![PlanColumn {
+            column: Some("DATA".to_string()),
+            json_path: vec![JsonOperation::Arrow(JsonOperand::Key("a".into()))],
+            cast: None,
+            aggregate: None,
+            aggregate_cast: None,
+            from: None,
+            output_name: "a".to_string(),
+            numeric: false,
+        }]);
+        let built = build_read(&read).unwrap();
+        assert!(
+            built.sql.contains(
+                "'a' VALUE SUBSTR(JSON_QUERY(t.\"DATA\", '$.a' RETURNING CLOB WITH WRAPPER), 2, LENGTH(JSON_QUERY(t.\"DATA\", '$.a' RETURNING CLOB WITH WRAPPER)) - 2) FORMAT JSON"
+            ),
+            "{}",
+            built.sql
+        );
+    }
+
+    #[test]
+    fn json_path_casts_extract_text_first() {
+        let read = plan(vec![PlanColumn {
+            column: Some("DATA".to_string()),
+            json_path: vec![JsonOperation::DoubleArrow(JsonOperand::Key("age".into()))],
+            cast: Some("int".to_string()),
+            aggregate: None,
+            aggregate_cast: None,
+            from: None,
+            output_name: "age".to_string(),
+            numeric: false,
+        }]);
+        let built = build_read(&read).unwrap();
+        assert!(
+            built
+                .sql
+                .contains("'age' VALUE CAST(JSON_VALUE(t.\"DATA\", '$.age') AS NUMBER)"),
+            "{}",
+            built.sql
+        );
+        assert!(!built.sql.contains("FORMAT JSON"), "{}", built.sql);
     }
 
     #[test]
@@ -1022,12 +1265,13 @@ mod tests {
         assert!(
             built
                 .sql
-                .contains("JSON_ARRAYAGG(a2.\"pgrst_json\" RETURNING CLOB)"),
+                .contains("JSON_ARRAYAGG(a2.\"pgrst_json\" FORMAT JSON RETURNING CLOB)"),
             "{}",
             built.sql
         );
         assert!(built.sql.contains("TO_CLOB('[]')"), "{}", built.sql);
         assert!(built.sql.contains("WHERE e1.\"ID\" = t.\"PROJECT_ID\""));
+        assert!(built.sql.contains("'$' RETURNING CLOB)"), "{}", built.sql);
     }
 
     #[test]
@@ -1083,6 +1327,103 @@ mod tests {
     }
 
     #[test]
+    fn legacy_servers_page_with_a_rownum_window() {
+        let mut read = plan(vec![column("ID")]);
+        read.legacy = true;
+        read.order.push(ResolvedOrder {
+            column: "ID".to_string(),
+            json_path: Vec::new(),
+            direction: Some(OrderDirection::Asc),
+            nulls: None,
+        });
+        read.range = RangeQuery {
+            offset: 10,
+            limit: Some(5),
+        };
+        let built = build_read(&read).unwrap();
+        assert!(!built.sql.contains("OFFSET"), "{}", built.sql);
+        // The order stays inside the numbered window, so the page keeps it.
+        assert!(built.sql.contains("ORDER BY t.\"ID\" ASC"), "{}", built.sql);
+        assert!(
+            built
+                .sql
+                .contains("SELECT orest_i.*, ROWNUM AS \"OREST_RN\" FROM ("),
+            "{}",
+            built.sql
+        );
+        assert!(built.sql.contains("WHERE ROWNUM <= 15"), "{}", built.sql);
+        assert!(
+            built.sql.contains("WHERE \"OREST_RN\" > 10"),
+            "{}",
+            built.sql
+        );
+
+        // An offset without a limit numbers every row and skips the first ones.
+        let mut read = plan(vec![column("ID")]);
+        read.legacy = true;
+        read.range = RangeQuery {
+            offset: 30,
+            limit: None,
+        };
+        let built = build_read(&read).unwrap();
+        assert!(!built.sql.contains("WHERE ROWNUM <="), "{}", built.sql);
+        assert!(
+            built.sql.contains("WHERE \"OREST_RN\" > 30"),
+            "{}",
+            built.sql
+        );
+    }
+
+    #[test]
+    fn legacy_servers_project_plain_columns_with_an_assembly() {
+        let mut read = plan(vec![column("ID"), column("NAME")]);
+        read.legacy = true;
+        read.columns[0].numeric = true;
+        read.count = Some(CountKind::Exact);
+        let built = build_read(&read).unwrap();
+        assert!(!built.sql.contains("JSON_OBJECT"), "{}", built.sql);
+        assert!(
+            built
+                .sql
+                .starts_with("SELECT t.\"ID\" AS \"ID\", t.\"NAME\" AS \"NAME\""),
+            "{}",
+            built.sql
+        );
+        assert!(
+            built.sql.contains("COUNT(*) OVER () AS \"pgrst_total\""),
+            "{}",
+            built.sql
+        );
+        let assembly = built.assembly.expect("an assembly");
+        assert_eq!(
+            assembly.keys,
+            vec![
+                ("ID".to_string(), JsonKind::Number),
+                ("NAME".to_string(), JsonKind::Text),
+            ]
+        );
+        assert!(assembly.total);
+    }
+
+    #[test]
+    fn legacy_servers_reject_the_json_only_features_with_pgrst127() {
+        let mut read = plan(vec![column("ID")]);
+        read.legacy = true;
+        read.embeds.push(embed(Cardinality::OneToMany));
+        assert_eq!(build_read(&read).unwrap_err().code, "PGRST127");
+
+        let mut read = plan(vec![column("ID")]);
+        read.legacy = true;
+        read.filters.push(ResolvedFilter {
+            column: "DATA".to_string(),
+            json_path: vec![JsonOperation::DoubleArrow(JsonOperand::Key("name".into()))],
+            op: eq("x"),
+        });
+        let error = build_read(&read).unwrap_err();
+        assert_eq!(error.code, "PGRST127");
+    }
+
+    #[test]
     fn spread_columns_use_the_join_alias() {
         let mut read = plan(vec![column("ID")]);
         let mut spread = column("NAME");
@@ -1120,6 +1461,7 @@ mod tests {
                 aggregate_cast: None,
                 from: None,
                 output_name: "total".to_string(),
+                numeric: true,
             },
         ]);
         let built = build_read(&read).unwrap();
@@ -1146,6 +1488,7 @@ mod tests {
             aggregate_cast: None,
             from: None,
             output_name: "count".to_string(),
+            numeric: true,
         }]);
         read.order.push(ResolvedOrder {
             column: "ID".to_string(),
@@ -1322,6 +1665,7 @@ mod tests {
             aggregate_cast: None,
             from: None,
             output_name: "max".to_string(),
+            numeric: true,
         }]);
         read.count = Some(CountKind::Exact);
         let built = build_read(&read).unwrap();

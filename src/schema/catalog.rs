@@ -8,7 +8,7 @@
 //! The exposed schema names are bound as `:1`, `:2`, ... (see
 //! [`schema_bind_list`]), never interpolated into the SQL text.
 
-use crate::sql::{BindValue, SqlQuery};
+use crate::sql::{BindValue, JsonKind, RowAssembly, SqlQuery};
 
 /// Produces `:1, :2, ...` for `n` bind variables.
 pub fn schema_bind_list(n: usize) -> String {
@@ -45,42 +45,96 @@ impl CatalogQueries {
     }
 }
 
-pub fn queries(schemas: &[String]) -> CatalogQueries {
+pub fn queries(schemas: &[String], legacy: bool, has_virtual_columns: bool) -> CatalogQueries {
     CatalogQueries {
-        relations: relations(schemas),
-        columns: columns(schemas),
-        primary_keys: primary_keys(schemas),
-        unique_constraints: unique_constraints(schemas),
-        foreign_keys: foreign_keys(schemas),
-        routines: routines(schemas),
-        routine_signatures: routine_signatures(schemas),
+        relations: relations(schemas, legacy),
+        columns: columns(schemas, legacy, has_virtual_columns),
+        primary_keys: primary_keys(schemas, legacy),
+        unique_constraints: unique_constraints(schemas, legacy),
+        foreign_keys: foreign_keys(schemas, legacy),
+        routines: routines(schemas, legacy),
+        routine_signatures: routine_signatures(schemas, legacy),
     }
+}
+
+/// Server version probes, tried in order. `v$version` needs a grant that
+/// application accounts often lack, while `product_component_version` is
+/// readable by PUBLIC. The value is aliased to `pgrst_json` because the fetch
+/// path keys rows by that column name; the string itself is the raw banner or
+/// version, not JSON, and [`crate::schema::load::parse_version`] consumes it.
+pub fn version_probes() -> [SqlQuery; 2] {
+    [
+        SqlQuery::plain(
+            "SELECT banner AS \"pgrst_json\" FROM v$version WHERE ROWNUM = 1",
+            Vec::new(),
+        ),
+        SqlQuery::plain(
+            "SELECT version AS \"pgrst_json\" FROM product_component_version WHERE ROWNUM = 1",
+            Vec::new(),
+        ),
+    ]
 }
 
 /// Wraps a data dictionary query so that every row is returned as a JSON
 /// document. `columns` are the output column names of `inner`, which have to be
 /// spelled exactly as Oracle returns them (unquoted aliases fold to uppercase).
-fn wrap(inner: &str, columns: &[&str], schemas: &[String]) -> SqlQuery {
-    let pairs: Vec<String> = columns
+///
+/// On a server without `JSON_OBJECT` (Oracle < 12.2) the columns are selected
+/// plainly and [`SqlQuery::assembly`] tells the fetch layer how to build the
+/// document. `numbers` names the columns that must not be quoted.
+fn wrap(
+    inner: &str,
+    columns: &[&str],
+    numbers: &[&str],
+    schemas: &[String],
+    legacy: bool,
+) -> SqlQuery {
+    let binds: Vec<BindValue> = schemas
         .iter()
-        .map(|column| format!("'{column}' VALUE t.\"{column}\""))
+        .map(|schema| BindValue::Text(schema.clone()))
         .collect();
-    let sql = format!(
-        "SELECT JSON_OBJECT({} RETURNING CLOB) AS \"pgrst_json\"\n  FROM (\n{}\n) t",
-        pairs.join(", "),
-        inner.replace("{schemas}", &schema_bind_list(schemas.len()))
-    );
+    let body = inner.replace("{schemas}", &schema_bind_list(schemas.len()));
+    if !legacy {
+        let pairs: Vec<String> = columns
+            .iter()
+            .map(|column| format!("'{column}' VALUE t.\"{column}\""))
+            .collect();
+        let sql = format!(
+            "SELECT JSON_OBJECT({} RETURNING CLOB) AS \"pgrst_json\"\n  FROM (\n{}\n) t",
+            pairs.join(", "),
+            body
+        );
+        return SqlQuery::plain(sql, binds);
+    }
+    let projection: Vec<String> = columns
+        .iter()
+        .map(|column| format!("t.\"{column}\""))
+        .collect();
+    let sql = format!("SELECT {}\n  FROM (\n{}\n) t", projection.join(", "), body);
+    let keys = columns
+        .iter()
+        .map(|column| {
+            let kind = if numbers.contains(column) {
+                JsonKind::Number
+            } else {
+                JsonKind::Text
+            };
+            (column.to_string(), kind)
+        })
+        .collect();
     SqlQuery {
         sql,
-        binds: schemas
-            .iter()
-            .map(|schema| BindValue::Text(schema.clone()))
-            .collect(),
+        binds,
+        assembly: Some(RowAssembly {
+            keys,
+            total: false,
+            nulls_stripped: false,
+        }),
     }
 }
 
 /// Tables, views and materialized views in the exposed schemas.
-fn relations(schemas: &[String]) -> SqlQuery {
+fn relations(schemas: &[String], legacy: bool) -> SqlQuery {
     wrap(
         "\
    SELECT t.owner, t.table_name, 'TABLE' AS relkind
@@ -99,13 +153,24 @@ fn relations(schemas: &[String]) -> SqlQuery {
     WHERE m.owner IN ({schemas})
    ORDER BY 1, 2",
         &["OWNER", "TABLE_NAME", "RELKIND"],
+        &[],
         schemas,
+        legacy,
     )
 }
 
 /// Columns with the information needed for JSON conversion and coercion.
-fn columns(schemas: &[String]) -> SqlQuery {
-    wrap(
+/// `ALL_TAB_COLUMNS` never carries `HIDDEN_COLUMN` (it filters hidden columns
+/// out); `ALL_TAB_COLS` has the column since Oracle 10g, so it is used for
+/// every server version. `VIRTUAL_COLUMN` only exists from 11g on (10g has no
+/// virtual columns), so older servers select a literal `'NO'` instead.
+fn columns(schemas: &[String], legacy: bool, has_virtual_columns: bool) -> SqlQuery {
+    let virtual_expr = if has_virtual_columns {
+        "c.virtual_column"
+    } else {
+        "'NO' AS virtual_column"
+    };
+    let inner = format!(
         "\
    SELECT c.owner,
           c.table_name,
@@ -116,11 +181,15 @@ fn columns(schemas: &[String]) -> SqlQuery {
           c.char_length,
           c.nullable,
           c.column_id,
-          c.hidden_column
-     FROM all_tab_columns c
-    WHERE c.owner IN ({schemas})
+          c.hidden_column,
+          {virtual_expr}
+     FROM all_tab_cols c
+    WHERE c.owner IN ({{schemas}})
       AND c.hidden_column = 'NO'
-    ORDER BY c.owner, c.table_name, c.column_id",
+    ORDER BY c.owner, c.table_name, c.column_id"
+    );
+    wrap(
+        &inner,
         &[
             "OWNER",
             "TABLE_NAME",
@@ -132,13 +201,16 @@ fn columns(schemas: &[String]) -> SqlQuery {
             "NULLABLE",
             "COLUMN_ID",
             "HIDDEN_COLUMN",
+            "VIRTUAL_COLUMN",
         ],
+        &["DATA_PRECISION", "DATA_SCALE", "CHAR_LENGTH", "COLUMN_ID"],
         schemas,
+        legacy,
     )
 }
 
 /// Primary keys, one row per key column, ordered by position.
-fn primary_keys(schemas: &[String]) -> SqlQuery {
+fn primary_keys(schemas: &[String], legacy: bool) -> SqlQuery {
     wrap(
         "\
    SELECT c.owner, c.table_name, cc.column_name, cc.position
@@ -150,12 +222,14 @@ fn primary_keys(schemas: &[String]) -> SqlQuery {
       AND c.owner IN ({schemas})
     ORDER BY c.owner, c.table_name, cc.position",
         &["OWNER", "TABLE_NAME", "COLUMN_NAME", "POSITION"],
+        &["POSITION"],
         schemas,
+        legacy,
     )
 }
 
 /// Unique constraints, used to detect one-to-one relationships.
-fn unique_constraints(schemas: &[String]) -> SqlQuery {
+fn unique_constraints(schemas: &[String], legacy: bool) -> SqlQuery {
     wrap(
         "\
    SELECT c.owner, c.table_name, c.constraint_name, cc.column_name, cc.position
@@ -173,14 +247,16 @@ fn unique_constraints(schemas: &[String]) -> SqlQuery {
             "COLUMN_NAME",
             "POSITION",
         ],
+        &["POSITION"],
         schemas,
+        legacy,
     )
 }
 
 /// Foreign keys; the join on the target constraints gives the referenced
 /// columns in the same positional order, which is what resource embedding
 /// needs.
-fn foreign_keys(schemas: &[String]) -> SqlQuery {
+fn foreign_keys(schemas: &[String], legacy: bool) -> SqlQuery {
     wrap(
         "\
    SELECT c.owner            AS source_schema,
@@ -215,20 +291,23 @@ fn foreign_keys(schemas: &[String]) -> SqlQuery {
             "TARGET_TABLE",
             "TARGET_COLUMN",
         ],
+        &["POSITION"],
         schemas,
+        legacy,
     )
 }
 
 /// Routines exposed as `/rpc/*`: standalone and packaged functions and
 /// procedures with their `IN`/`OUT` arguments. `POSITION = 0` carries the
-/// return type of a function.
-fn routines(schemas: &[String]) -> SqlQuery {
+/// return type of a function. `ALL_ARGUMENTS` has no `PROCEDURE_NAME` column:
+/// `OBJECT_NAME` is the subprogram name and `PACKAGE_NAME` the package it
+/// belongs to (empty for standalone routines).
+fn routines(schemas: &[String], legacy: bool) -> SqlQuery {
     wrap(
         "\
    SELECT a.owner,
           a.object_name,
           a.package_name,
-          a.procedure_name,
           a.argument_name,
           a.position,
           a.sequence,
@@ -239,13 +318,12 @@ fn routines(schemas: &[String]) -> SqlQuery {
     WHERE a.owner IN ({schemas})
       AND a.data_level = 0
       AND a.object_name NOT LIKE 'BIN$%'
-    ORDER BY a.owner, a.object_name, a.package_name, a.procedure_name,
+    ORDER BY a.owner, a.object_name, a.package_name,
              a.overload, a.sequence",
         &[
             "OWNER",
             "OBJECT_NAME",
             "PACKAGE_NAME",
-            "PROCEDURE_NAME",
             "ARGUMENT_NAME",
             "POSITION",
             "SEQUENCE",
@@ -253,28 +331,30 @@ fn routines(schemas: &[String]) -> SqlQuery {
             "IN_OUT",
             "OVERLOAD",
         ],
+        &["POSITION", "SEQUENCE"],
         schemas,
+        legacy,
     )
 }
 
-/// Whether a routine is a function or a procedure. `ALL_ARGUMENTS` alone cannot
-/// tell them apart reliably (a procedure may have no `OUT` argument).
-fn routine_signatures(schemas: &[String]) -> SqlQuery {
+/// Every declared function/procedure, used to pick up zero-argument
+/// procedures that `ALL_ARGUMENTS` omits starting with Oracle 12.1.0.2.
+/// `ALL_PROCEDURES` has no `PACKAGE_NAME` column: for a packaged subprogram
+/// `OBJECT_NAME` is the package name and `PROCEDURE_NAME` the subprogram name;
+/// for a standalone routine `PROCEDURE_NAME` repeats `OBJECT_NAME` (or is
+/// null). `OBJECT_TYPE` distinguishes functions from procedures.
+fn routine_signatures(schemas: &[String], legacy: bool) -> SqlQuery {
     wrap(
         "\
-   SELECT p.owner, p.object_name, p.package_name, p.procedure_name, p.object_type
+   SELECT p.owner, p.object_name, p.procedure_name, p.object_type
      FROM all_procedures p
     WHERE p.owner IN ({schemas})
       AND p.object_type IN ('FUNCTION', 'PROCEDURE')
-    ORDER BY p.owner, p.object_name, p.package_name, p.procedure_name",
-        &[
-            "OWNER",
-            "OBJECT_NAME",
-            "PACKAGE_NAME",
-            "PROCEDURE_NAME",
-            "OBJECT_TYPE",
-        ],
+    ORDER BY p.owner, p.object_name, p.procedure_name",
+        &["OWNER", "OBJECT_NAME", "PROCEDURE_NAME", "OBJECT_TYPE"],
+        &[],
         schemas,
+        legacy,
     )
 }
 
@@ -290,7 +370,7 @@ mod tests {
     #[test]
     fn every_query_returns_json_and_binds_its_schemas() {
         let schemas = vec!["API".to_string(), "OTHER".to_string()];
-        for (label, query) in queries(&schemas).labelled() {
+        for (label, query) in queries(&schemas, false, true).labelled() {
             assert!(
                 query.sql.starts_with("SELECT JSON_OBJECT("),
                 "{label} does not return JSON"
@@ -308,6 +388,60 @@ mod tests {
                 "{label} does not bind its schemas"
             );
             assert_eq!(query.binds.len(), 2, "{label} binds");
+            assert!(query.assembly.is_none(), "{label} carries an assembly");
         }
+    }
+
+    #[test]
+    fn legacy_queries_select_plain_columns_with_an_assembly() {
+        let schemas = vec!["API".to_string()];
+        for (label, query) in queries(&schemas, true, true).labelled() {
+            assert!(
+                !query.sql.contains("JSON_OBJECT"),
+                "{label} still uses JSON_OBJECT"
+            );
+            let assembly = query.assembly.as_ref().unwrap_or_else(|| {
+                panic!("{label} does not carry a row assembly");
+            });
+            assert!(!assembly.keys.is_empty(), "{label} has no keys");
+            assert!(!assembly.total, "{label} should not have a total");
+            assert!(
+                query.sql.contains(":1"),
+                "{label} does not bind its schemas"
+            );
+        }
+        // Numbers are declared so they are not quoted in the JSON document.
+        let binding = queries(&schemas, true, true).primary_keys.assembly.unwrap();
+        let position = binding
+            .keys
+            .iter()
+            .find(|(key, _)| key == "POSITION")
+            .unwrap();
+        assert_eq!(position.1, JsonKind::Number);
+        // The legacy column dictionary reads ALL_TAB_COLS.
+        assert!(
+            queries(&schemas, true, true)
+                .columns
+                .sql
+                .contains("FROM all_tab_cols c"),
+            "{}",
+            queries(&schemas, true, true).columns.sql
+        );
+        // 10g has no VIRTUAL_COLUMN dictionary column; a literal is selected
+        // instead so the query stays runnable there.
+        let columns_10g = queries(&schemas, true, false).columns.sql;
+        assert!(
+            columns_10g.contains("'NO' AS virtual_column"),
+            "{columns_10g}"
+        );
+        assert!(!columns_10g.contains("c.virtual_column"), "{columns_10g}");
+        assert!(
+            queries(&schemas, false, true)
+                .columns
+                .sql
+                .contains("c.virtual_column"),
+            "{}",
+            queries(&schemas, false, true).columns.sql
+        );
     }
 }
