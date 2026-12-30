@@ -1,6 +1,6 @@
 //! Filter operators and their URL syntax (`?col=eq.value`, `?col=not.in.(1,2)`).
 
-use super::parser::{Parser, QpError};
+use super::parser::{Parser, QpError, echo};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SimpleOperator {
@@ -97,7 +97,7 @@ fn parse_operation(parser: &mut Parser<'_>) -> Result<Operation, QpError> {
         return Ok(op);
     }
     Err(QpError {
-        message: format!("failed to parse filter ({})", parser.input()),
+        message: format!("failed to parse filter ({})", echo(parser.input())),
         details: QpError::unexpected(
             &parser
                 .rest()
@@ -127,7 +127,7 @@ fn parse_list(parser: &mut Parser<'_>) -> Result<Vec<String>, QpError> {
     parser.skip_ws();
     if !parser.eat_char('(') {
         return Err(QpError {
-            message: format!("failed to parse in list ({})", parser.input()),
+            message: format!("failed to parse in list ({})", echo(parser.input())),
             details: "expecting \"(\"".to_string(),
         });
     }
@@ -152,7 +152,7 @@ fn parse_list(parser: &mut Parser<'_>) -> Result<Vec<String>, QpError> {
             return Ok(values);
         }
         return Err(QpError {
-            message: format!("failed to parse in list ({})", parser.input()),
+            message: format!("failed to parse in list ({})", echo(parser.input())),
             details: "expecting \",\" or \")\"".to_string(),
         });
     }
@@ -173,7 +173,7 @@ fn parse_is(parser: &mut Parser<'_>) -> Result<Option<Operation>, QpError> {
         "unknown" => IsValue::Unknown,
         other => {
             return Err(QpError {
-                message: format!("failed to parse filter ({})", parser.input()),
+                message: format!("failed to parse filter ({})", echo(parser.input())),
                 details: format!(
                     "unexpected \"{other}\" expecting isVal: (null, not_null, true, false, unknown)"
                 ),
@@ -210,7 +210,7 @@ fn parse_fts(parser: &mut Parser<'_>) -> Result<Option<Operation>, QpError> {
         }
         if !parser.eat_char('.') {
             return Err(QpError {
-                message: format!("failed to parse filter ({})", parser.input()),
+                message: format!("failed to parse filter ({})", echo(parser.input())),
                 details: "expecting delimiter (.)".to_string(),
             });
         }
@@ -273,7 +273,7 @@ fn parse_quant(parser: &mut Parser<'_>) -> Result<Option<Operation>, QpError> {
                 "all" => Some(Quantifier::All),
                 _ => {
                     return Err(QpError {
-                        message: format!("failed to parse filter ({})", parser.input()),
+                        message: format!("failed to parse filter ({})", echo(parser.input())),
                         details: "expecting \"any\" or \"all\"".to_string(),
                     });
                 }
@@ -281,7 +281,7 @@ fn parse_quant(parser: &mut Parser<'_>) -> Result<Option<Operation>, QpError> {
         }
         if !parser.eat_char('.') {
             return Err(QpError {
-                message: format!("failed to parse filter ({})", parser.input()),
+                message: format!("failed to parse filter ({})", echo(parser.input())),
                 details: "expecting delimiter (.)".to_string(),
             });
         }
@@ -303,7 +303,7 @@ fn parse_keyword_value(parser: &mut Parser<'_>, token: &str) -> Option<Result<St
     parser.eat(token);
     if !parser.eat_char('.') {
         return Some(Err(QpError {
-            message: format!("failed to parse filter ({})", parser.input()),
+            message: format!("failed to parse filter ({})", echo(parser.input())),
             details: "expecting delimiter (.)".to_string(),
         }));
     }

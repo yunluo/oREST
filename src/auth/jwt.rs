@@ -7,6 +7,7 @@
 //! * PGRST301 - the token could not be decoded
 //! * PGRST302 - anonymous access is disabled and no token was sent
 //! * PGRST303 - the claims are invalid (expired, wrong audience, ...)
+//! * PGRST304 - `?access_token=` was sent while `allow-query-token` is off
 
 use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
@@ -27,14 +28,24 @@ pub struct JwtAuthenticator {
     secret: Option<String>,
     audience: Option<String>,
     role_claim_key: String,
+    /// Whether `?access_token=` may authenticate; off by default because a
+    /// token embedded in the URL leaks through browser history, proxy logs
+    /// and the `Referer` header.
+    allow_query_token: bool,
 }
 
 impl JwtAuthenticator {
-    pub fn new(secret: Option<String>, audience: Option<String>, role_claim_key: String) -> Self {
+    pub fn new(
+        secret: Option<String>,
+        audience: Option<String>,
+        role_claim_key: String,
+        allow_query_token: bool,
+    ) -> Self {
         Self {
             secret,
             audience,
             role_claim_key,
+            allow_query_token,
         }
     }
 
@@ -43,7 +54,34 @@ impl JwtAuthenticator {
             config.jwt_secret.clone(),
             config.jwt_aud.clone(),
             config.role_claim_key.clone(),
+            config.allow_query_token,
         )
+    }
+
+    /// Whether `?access_token=` may authenticate (`allow-query-token`).
+    pub fn allows_query_token(&self) -> bool {
+        self.allow_query_token
+    }
+
+    /// Validates a token taken from `?access_token=` against the
+    /// `allow-query-token` switch. The switch is off by default; while off,
+    /// sending one is a hard 401 rather than a silent ignore, so a client
+    /// never wonders why its token does not work.
+    pub fn query_access_token<'a>(
+        &self,
+        value: Option<&'a str>,
+    ) -> Result<Option<&'a str>, ApiError> {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        if !self.allow_query_token {
+            return Err(ApiError::jwt(
+                "PGRST304",
+                "`?access_token=` is disabled; send the token in the Authorization: Bearer header",
+                StatusCode::UNAUTHORIZED,
+            ));
+        }
+        Ok(Some(value))
     }
 
     /// Token from `Authorization: Bearer <token>` or from `?access_token=`.
@@ -234,14 +272,31 @@ mod tests {
 
     #[test]
     fn anonymous_access_uses_the_anon_role() {
-        let auth = JwtAuthenticator::new(Some("secret".into()), None, "role".into());
+        let auth = JwtAuthenticator::new(Some("secret".into()), None, "role".into(), false);
         let context = auth.authenticate(None, Some("anon")).unwrap();
         assert_eq!(context.role.as_deref(), Some("anon"));
     }
 
     #[test]
+    fn query_tokens_are_rejected_by_default() {
+        let auth = JwtAuthenticator::new(Some("secret".into()), None, "role".into(), false);
+        let error = auth.query_access_token(Some("tok")).unwrap_err();
+        assert_eq!(error.code, "PGRST304");
+        assert_eq!(error.status, StatusCode::UNAUTHORIZED);
+        // Absence stays fine: the switch only refuses the parameter itself.
+        assert_eq!(auth.query_access_token(None).unwrap(), None);
+    }
+
+    #[test]
+    fn query_tokens_pass_when_the_switch_is_on() {
+        let auth = JwtAuthenticator::new(Some("secret".into()), None, "role".into(), true);
+        assert_eq!(auth.query_access_token(Some("tok")).unwrap(), Some("tok"));
+        assert_eq!(auth.query_access_token(None).unwrap(), None);
+    }
+
+    #[test]
     fn anonymous_access_can_be_disabled() {
-        let auth = JwtAuthenticator::new(Some("secret".into()), None, "role".into());
+        let auth = JwtAuthenticator::new(Some("secret".into()), None, "role".into(), false);
         let error = auth.authenticate(None, None).unwrap_err();
         assert_eq!(error.code, "PGRST302");
         assert_eq!(error.status, StatusCode::UNAUTHORIZED);
@@ -249,7 +304,7 @@ mod tests {
 
     #[test]
     fn reads_the_role_claim() {
-        let auth = JwtAuthenticator::new(Some("secret".into()), None, "role".into());
+        let auth = JwtAuthenticator::new(Some("secret".into()), None, "role".into(), false);
         let token = token("secret", json!({"role": "admin", "sub": "1"}));
         let context = auth.authenticate(Some(&token), Some("anon")).unwrap();
         assert_eq!(context.role.as_deref(), Some("admin"));
@@ -257,7 +312,7 @@ mod tests {
 
     #[test]
     fn missing_role_claim_falls_back_to_anon() {
-        let auth = JwtAuthenticator::new(Some("secret".into()), None, "role".into());
+        let auth = JwtAuthenticator::new(Some("secret".into()), None, "role".into(), false);
         let token = token("secret", json!({"sub": "1"}));
         let context = auth.authenticate(Some(&token), Some("anon")).unwrap();
         assert_eq!(context.role.as_deref(), Some("anon"));
@@ -267,7 +322,7 @@ mod tests {
     fn a_token_without_a_role_and_no_anon_role_is_rejected() {
         // A validly signed token that carries no role must not silently run as
         // the connecting user when anonymous access is disabled.
-        let auth = JwtAuthenticator::new(Some("secret".into()), None, "role".into());
+        let auth = JwtAuthenticator::new(Some("secret".into()), None, "role".into(), false);
         let token = token("secret", json!({"sub": "1"}));
         let error = auth.authenticate(Some(&token), None).unwrap_err();
         assert_eq!(error.code, "PGRST302");
@@ -276,7 +331,7 @@ mod tests {
 
     #[test]
     fn a_future_nbf_claim_is_rejected() {
-        let auth = JwtAuthenticator::new(Some("secret".into()), None, "role".into());
+        let auth = JwtAuthenticator::new(Some("secret".into()), None, "role".into(), false);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -288,7 +343,12 @@ mod tests {
 
     #[test]
     fn dotted_role_claim_paths_are_supported() {
-        let auth = JwtAuthenticator::new(Some("secret".into()), None, ".app_metadata.role".into());
+        let auth = JwtAuthenticator::new(
+            Some("secret".into()),
+            None,
+            ".app_metadata.role".into(),
+            false,
+        );
         let nested = self::token(
             "secret",
             json!({"app_metadata": {"role": "admin"}, "role": "anon"}),
@@ -296,7 +356,7 @@ mod tests {
         let context = auth.authenticate(Some(&nested), Some("anon")).unwrap();
         assert_eq!(context.role.as_deref(), Some("admin"));
 
-        let auth = JwtAuthenticator::new(Some("secret".into()), None, ".role".into());
+        let auth = JwtAuthenticator::new(Some("secret".into()), None, ".role".into(), false);
         let flat = self::token("secret", json!({"role": "admin"}));
         let context = auth.authenticate(Some(&flat), Some("anon")).unwrap();
         assert_eq!(context.role.as_deref(), Some("admin"));
@@ -304,7 +364,7 @@ mod tests {
 
     #[test]
     fn rejects_tokens_signed_with_another_key() {
-        let auth = JwtAuthenticator::new(Some("secret".into()), None, "role".into());
+        let auth = JwtAuthenticator::new(Some("secret".into()), None, "role".into(), false);
         let token = token("other", json!({"role": "admin"}));
         let error = auth.authenticate(Some(&token), Some("anon")).unwrap_err();
         assert_eq!(error.code, "PGRST301");
@@ -312,7 +372,7 @@ mod tests {
 
     #[test]
     fn rejects_expired_tokens() {
-        let auth = JwtAuthenticator::new(Some("secret".into()), None, "role".into());
+        let auth = JwtAuthenticator::new(Some("secret".into()), None, "role".into(), false);
         let token = token("secret", json!({"role": "admin", "exp": 1}));
         let error = auth.authenticate(Some(&token), Some("anon")).unwrap_err();
         assert_eq!(error.code, "PGRST303");
@@ -321,7 +381,7 @@ mod tests {
 
     #[test]
     fn missing_secret_is_a_server_error() {
-        let auth = JwtAuthenticator::new(None, None, "role".into());
+        let auth = JwtAuthenticator::new(None, None, "role".into(), false);
         let error = auth
             .authenticate(Some("whatever"), Some("anon"))
             .unwrap_err();

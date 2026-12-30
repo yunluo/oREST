@@ -171,7 +171,7 @@ pub fn parse_tree_path(key: &str) -> Result<(EmbedPath, String), ApiError> {
 
     let last = segments.pop().ok_or_else(|| {
         ApiError::query_param(
-            format!("failed to parse tree path ({key})"),
+            format!("failed to parse tree path ({})", parser::echo(key)),
             "unexpected empty path",
         )
     })?;

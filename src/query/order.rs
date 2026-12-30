@@ -1,7 +1,7 @@
 //! `order=` grammar: `id.desc.nullsfirst`, `name`, `clients(name).asc`.
 
 use super::field::{self, Field};
-use super::parser::{Parser, QpError};
+use super::parser::{Parser, QpError, echo};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrderDirection {
@@ -29,7 +29,7 @@ pub fn parse_order(input: &str) -> Result<Vec<OrderTerm>, QpError> {
     parser.skip_ws();
     if parser.is_eof() {
         return Err(QpError {
-            message: format!("failed to parse order ({input})"),
+            message: format!("failed to parse order ({})", echo(input)),
             details: "expecting a column name".to_string(),
         });
     }
@@ -44,7 +44,7 @@ pub fn parse_order(input: &str) -> Result<Vec<OrderTerm>, QpError> {
     }
     if !parser.is_eof() {
         return Err(QpError {
-            message: format!("failed to parse order ({input})"),
+            message: format!("failed to parse order ({})", echo(input)),
             details: QpError::unexpected(
                 &parser
                     .rest()
@@ -69,7 +69,7 @@ fn parse_term(parser: &mut Parser<'_>) -> Result<OrderTerm, QpError> {
             parser.skip_ws();
             if !parser.eat_char(')') {
                 return Err(QpError {
-                    message: format!("failed to parse order ({})", parser.input()),
+                    message: format!("failed to parse order ({})", echo(parser.input())),
                     details: "expecting \")\"".to_string(),
                 });
             }

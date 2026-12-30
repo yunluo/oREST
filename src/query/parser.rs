@@ -4,6 +4,24 @@
 //! close to the ones Parsec produces in PostgREST and makes backtracking
 //! explicit through `pos`/`restore`.
 
+/// Upper bound for the input echoed inside parse-error messages, so a huge
+/// query string cannot be amplified into responses and logs (PGRST100 bodies).
+pub const MAX_ECHO: usize = 100;
+
+/// The input fragment an error message may echo, truncated at a character
+/// boundary with an ellipsis marker when longer than [`MAX_ECHO`].
+pub fn echo(input: &str) -> String {
+    let mut end = MAX_ECHO.min(input.len());
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end < input.len() {
+        format!("{}…", &input[..end])
+    } else {
+        input.to_string()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QpError {
     pub message: String,
@@ -13,7 +31,7 @@ pub struct QpError {
 impl QpError {
     pub fn new(context: &str, input: &str, details: impl Into<String>) -> Self {
         Self {
-            message: format!("failed to parse {context} ({input})"),
+            message: format!("failed to parse {context} ({})", echo(input)),
             details: details.into(),
         }
     }
@@ -196,5 +214,19 @@ mod tests {
             split_csv(r#"id,"a,b",name"#),
             vec!["id".to_string(), "\"a,b\"".to_string(), "name".to_string()]
         );
+    }
+
+    #[test]
+    fn echo_truncates_long_input_at_a_character_boundary() {
+        let short = "id.eq.1";
+        assert_eq!(echo(short), short);
+        let long = "x".repeat(MAX_ECHO + 50);
+        let echoed = echo(&long);
+        assert_eq!(echoed.chars().count(), MAX_ECHO + 1);
+        assert!(echoed.ends_with('…'));
+        // Multi-byte input is truncated on a character boundary, not mid-codepoint:
+        // 100 bytes fit 33 three-byte characters, then the ellipsis.
+        let unicode = "漢字".repeat(MAX_ECHO);
+        assert_eq!(echo(&unicode).chars().count(), MAX_ECHO / 3 + 1);
     }
 }

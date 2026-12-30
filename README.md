@@ -44,8 +44,26 @@ Client，也不需要 `oci.dll`）。数据库不可达时进程仍会启动，H
 
 ## 部署注意事项
 
-* **生产必须配置 `db-max-rows`**（`[db.<名称>]` 组）。它默认不限制，而结果是全量
-  收进内存后再返回——一条无 `WHERE` 的大表查询会吃满进程内存。
+* 内置安全默认值（按库可覆盖）：`max-rows` 默认 **1000**（不写时不再是全量返回——
+  一条无 `WHERE` 的大表查询默认不会吃满进程内存），`statement-timeout` 默认
+  **30000 毫秒**（失控的查询不会永久占住池连接）。两者显式写 `0` 表示取消限制；
+  需要更大结果集的客户端应按需调高 `max-rows`，而不是关掉它。
+* JWT 默认只接受 `Authorization: Bearer` 请求头。URL 查询参数 `?access_token=`
+  （PostgREST 兼容）默认**拒绝**（PGRST304）——URL 里的 token 会留在浏览器历史、
+  代理日志和 `Referer` 头里；确有需要时在 `[jwt]` 组设 `allow-query-token = true`
+  显式打开。访问日志在 debug 级别也对 `access_token` 做了脱敏（`***`）。
+  JWT secret 请使用至少 32 个随机字节（如 `openssl rand -base64 32`）——程序
+  不校验强度，短 secret 可被暴力穷举。
+* 数据库连接默认走 TCP 明文（口令与数据可见于网络）。传输加密需在 `uri` 的
+  connect string 里写完整 TNS 描述符（`(PROTOCOL=TCPS)…`，配合驱动侧 wallet），
+  或者把服务与库放在受控网段；程序不提供 wallet 配置项。
+* OpenAPI 文档（`GET /<库名>`）对所有认证用户展示**连接用户**权限视角的完整
+  元数据（表/列/例程），不按请求者的 JWT role 过滤；实际数据访问仍由数据库的
+  `SET ROLE` + grants 把关。要求元数据也不可见时设
+  `openapi-mode = "disabled"`。
+* `verbose-errors = false` 只去掉响应里的 `details`/`hint` 字段，`message`
+  仍保留 Oracle 原始错误文本（与 PostgREST 一致，客户端依赖它诊断）。要求
+  message 也不含库结构信息时，只能自行在网关层改写。
 
 ## 数据库版本要求
 

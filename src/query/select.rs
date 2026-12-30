@@ -2,7 +2,7 @@
 //! spread operator.
 
 use super::field::{self, Field};
-use super::parser::{Parser, QpError};
+use super::parser::{Parser, QpError, echo};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AggregateFunction {
@@ -76,7 +76,7 @@ pub fn parse_select(input: &str) -> Result<Vec<SelectItem>, QpError> {
     parser.skip_ws();
     if !parser.is_eof() {
         return Err(QpError {
-            message: format!("failed to parse select parameter ({input})"),
+            message: format!("failed to parse select parameter ({})", echo(input)),
             details: QpError::unexpected(
                 &parser
                     .rest()
@@ -119,14 +119,20 @@ fn parse_item(parser: &mut Parser<'_>) -> Result<SelectItem, QpError> {
         parser.skip_ws();
         if !parser.eat_char('(') {
             return Err(QpError {
-                message: format!("failed to parse select parameter ({})", parser.input()),
+                message: format!(
+                    "failed to parse select parameter ({})",
+                    echo(parser.input())
+                ),
                 details: "expecting \"(\" after the spread relation".to_string(),
             });
         }
         let children = parse_forest(parser)?;
         if !parser.eat_char(')') {
             return Err(QpError {
-                message: format!("failed to parse select parameter ({})", parser.input()),
+                message: format!(
+                    "failed to parse select parameter ({})",
+                    echo(parser.input())
+                ),
                 details: "expecting \")\"".to_string(),
             });
         }
@@ -151,7 +157,10 @@ fn parse_relation(parser: &mut Parser<'_>) -> Result<SelectRelation, QpError> {
     let name = field::parse_field_name(parser)?;
     if name == "count" || name == "*" {
         return Err(QpError {
-            message: format!("failed to parse select parameter ({})", parser.input()),
+            message: format!(
+                "failed to parse select parameter ({})",
+                echo(parser.input())
+            ),
             details: "not a relation".to_string(),
         });
     }
@@ -159,14 +168,20 @@ fn parse_relation(parser: &mut Parser<'_>) -> Result<SelectRelation, QpError> {
     parser.skip_ws();
     if !parser.eat_char('(') {
         return Err(QpError {
-            message: format!("failed to parse select parameter ({})", parser.input()),
+            message: format!(
+                "failed to parse select parameter ({})",
+                echo(parser.input())
+            ),
             details: "expecting \"(\"".to_string(),
         });
     }
     let children = parse_forest(parser)?;
     if !parser.eat_char(')') {
         return Err(QpError {
-            message: format!("failed to parse select parameter ({})", parser.input()),
+            message: format!(
+                "failed to parse select parameter ({})",
+                echo(parser.input())
+            ),
             details: "expecting \")\"".to_string(),
         });
     }

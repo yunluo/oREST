@@ -3,7 +3,7 @@
 
 use super::field::{self, Field};
 use super::filter::{self, OpExpr, Operation};
-use super::parser::{Parser, QpError};
+use super::parser::{Parser, QpError, echo};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogicOperator {
@@ -33,7 +33,7 @@ pub fn parse_logic_tree(token: &str, value: &str) -> Result<LogicTree, QpError> 
     parser.skip_ws();
     if !parser.is_eof() {
         return Err(QpError {
-            message: format!("failed to parse logic tree ({value})"),
+            message: format!("failed to parse logic tree ({})", echo(value)),
             details: QpError::unexpected(
                 &parser
                     .rest()
@@ -56,7 +56,7 @@ fn parse_tree(parser: &mut Parser<'_>) -> Result<LogicTree, QpError> {
         LogicOperator::Or
     } else {
         return Err(QpError {
-            message: format!("failed to parse logic tree ({})", parser.input()),
+            message: format!("failed to parse logic tree ({})", echo(parser.input())),
             details: QpError::unexpected(
                 &parser
                     .rest()
@@ -71,7 +71,7 @@ fn parse_tree(parser: &mut Parser<'_>) -> Result<LogicTree, QpError> {
     parser.skip_ws();
     if !parser.eat_char('(') {
         return Err(QpError {
-            message: format!("failed to parse logic tree ({})", parser.input()),
+            message: format!("failed to parse logic tree ({})", echo(parser.input())),
             details: "expecting \"(\"".to_string(),
         });
     }
@@ -91,7 +91,7 @@ fn parse_tree(parser: &mut Parser<'_>) -> Result<LogicTree, QpError> {
             break;
         }
         return Err(QpError {
-            message: format!("failed to parse logic tree ({})", parser.input()),
+            message: format!("failed to parse logic tree ({})", echo(parser.input())),
             details: "expecting \",\" or \")\"".to_string(),
         });
     }
@@ -115,7 +115,7 @@ fn parse_child(parser: &mut Parser<'_>) -> Result<LogicNode, QpError> {
     let field = field::parse_field(parser)?;
     if !parser.eat_char('.') {
         return Err(QpError {
-            message: format!("failed to parse logic tree ({})", parser.input()),
+            message: format!("failed to parse logic tree ({})", echo(parser.input())),
             details: "expecting delimiter (.) after the field name".to_string(),
         });
     }

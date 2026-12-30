@@ -341,7 +341,7 @@ impl ApiError {
         .with_hint("The previous generation is still serving; fix the cause and reload again.")
     }
 
-    /// PGRST300/PGRST301/PGRST302/PGRST303 - JWT handling.
+    /// PGRST300/PGRST301/PGRST302/PGRST303/PGRST304 - JWT handling.
     pub fn jwt(code: &'static str, message: impl Into<String>, status: StatusCode) -> Self {
         Self::new(status, code, message)
     }

@@ -136,12 +136,17 @@ pub struct DbConfig {
     pub schemas: Vec<String>,
     pub extra_search_path: Vec<String>,
     pub anon_role: Option<String>,
+    /// Row cap for every read, `max-rows` in the file. Unset means the
+    /// built-in default ([`DEFAULT_MAX_ROWS`]); an explicit `0` lifts the cap.
     pub max_rows: Option<u64>,
     /// HTTP methods this database must not serve (`disabled-methods`), stored
     /// uppercase. Disabling is fail-close: the method answers 405 before any
     /// session work, and it disappears from `Allow` and the OpenAPI document.
     pub disabled_methods: Vec<String>,
     pub pre_request: Option<String>,
+    /// Driver call timeout in milliseconds, `statement-timeout` in the file.
+    /// Unset means the built-in default ([`DEFAULT_STATEMENT_TIMEOUT_MS`]); an
+    /// explicit `0` disables the timeout.
     pub statement_timeout_ms: Option<u64>,
     pub identifier_case: IdentifierCase,
     /// Publish the JWT claims to `SYS_CONTEXT('OREST', ...)` on every request.
@@ -149,6 +154,16 @@ pub struct DbConfig {
     /// by default.
     pub jwt_context: bool,
 }
+
+/// Row cap applied to every read when the configuration does not say
+/// otherwise. A default cap keeps an anonymous `GET` from pulling whole
+/// tables into the response and the pool; `max-rows = 0` lifts it.
+pub const DEFAULT_MAX_ROWS: u64 = 1000;
+
+/// Driver call timeout in milliseconds applied when the configuration does
+/// not say otherwise, so a runaway query cannot hold a pool slot forever;
+/// `statement-timeout = 0` disables it.
+pub const DEFAULT_STATEMENT_TIMEOUT_MS: u64 = 30_000;
 
 impl Default for DbConfig {
     fn default() -> Self {
@@ -165,13 +180,24 @@ impl Default for DbConfig {
             schemas: Vec::new(),
             extra_search_path: Vec::new(),
             anon_role: None,
-            max_rows: None,
+            max_rows: Some(DEFAULT_MAX_ROWS),
             disabled_methods: Vec::new(),
             pre_request: None,
-            statement_timeout_ms: None,
+            statement_timeout_ms: Some(DEFAULT_STATEMENT_TIMEOUT_MS),
             identifier_case: IdentifierCase::Preserve,
             jwt_context: false,
         }
+    }
+}
+
+/// Shared semantics for the two "explicit 0 lifts the limit" settings: absent
+/// means the built-in default cap, `0` means unlimited, anything else is taken
+/// verbatim.
+fn normalize_limit(value: Option<u64>, default: u64) -> Option<u64> {
+    match value {
+        None => Some(default),
+        Some(0) => None,
+        Some(n) => Some(n),
     }
 }
 
@@ -272,7 +298,7 @@ impl RawDb {
         if let Some(idletime) = self.pool_max_idletime {
             db.pool_max_idletime = idletime;
         }
-        db.max_rows = self.max_rows;
+        db.max_rows = normalize_limit(self.max_rows, DEFAULT_MAX_ROWS);
         if let Some(methods) = self.disabled_methods {
             db.disabled_methods = normalize_methods(&methods)
                 .map_err(|error| ConfigError::Invalid(format!("{context}: {error}")))?;
@@ -285,7 +311,8 @@ impl RawDb {
                 "{context}: pre-request must be a PL/SQL procedure name like API.PRE_REQUEST"
             )));
         }
-        db.statement_timeout_ms = self.statement_timeout_ms;
+        db.statement_timeout_ms =
+            normalize_limit(self.statement_timeout_ms, DEFAULT_STATEMENT_TIMEOUT_MS);
         if let Some(identifier_case) = self.identifier_case {
             db.identifier_case = identifier_case;
         }
@@ -432,6 +459,13 @@ pub struct AuthConfig {
     /// Claim holding the database role, `role` by default.
     #[serde(rename = "role-claim-key")]
     pub role_claim_key: String,
+    /// Whether `?access_token=` in the URL may authenticate
+    /// (`allow-query-token`). Off by default: a token in the URL leaks
+    /// through browser history, proxy logs and the `Referer` header, so the
+    /// `Authorization: Bearer` header is the supported way. When off, a
+    /// request that carries `?access_token=` is rejected outright.
+    #[serde(rename = "allow-query-token")]
+    pub allow_query_token: bool,
 }
 
 impl Default for AuthConfig {
@@ -440,6 +474,7 @@ impl Default for AuthConfig {
             jwt_secret: None,
             jwt_aud: None,
             role_claim_key: "role".to_string(),
+            allow_query_token: false,
         }
     }
 }
@@ -585,6 +620,11 @@ const ENV_OVERRIDES: &[(&str, &str, EnvKind)] = &[
     ("jwt-secret", "jwt.secret", EnvKind::Text),
     ("jwt-aud", "jwt.aud", EnvKind::Text),
     ("jwt-role-claim-key", "jwt.role-claim-key", EnvKind::Text),
+    (
+        "jwt-allow-query-token",
+        "jwt.allow-query-token",
+        EnvKind::Bool,
+    ),
     ("server-host", "server.host", EnvKind::Text),
     ("server-port", "server.port", EnvKind::Number),
     (
@@ -697,7 +737,9 @@ fn apply_db_env_from(
             }
             "db-pool-max-lifetime" => db.pool_max_lifetime = parse_number(suffix, &value)?,
             "db-pool-max-idletime" => db.pool_max_idletime = parse_number(suffix, &value)?,
-            "db-max-rows" => db.max_rows = Some(parse_number(suffix, &value)?),
+            "db-max-rows" => {
+                db.max_rows = normalize_limit(Some(parse_number(suffix, &value)?), DEFAULT_MAX_ROWS)
+            }
             "db-disabled-methods" => {
                 let methods: Vec<String> = value
                     .split(',')
@@ -715,7 +757,12 @@ fn apply_db_env_from(
                 }
                 db.pre_request = Some(value);
             }
-            "db-statement-timeout" => db.statement_timeout_ms = Some(parse_number(suffix, &value)?),
+            "db-statement-timeout" => {
+                db.statement_timeout_ms = normalize_limit(
+                    Some(parse_number(suffix, &value)?),
+                    DEFAULT_STATEMENT_TIMEOUT_MS,
+                );
+            }
             "db-identifier-case" => {
                 db.identifier_case = IdentifierCase::deserialize(toml::Value::String(value))
                     .map_err(|error| ConfigError::Invalid(format!("{suffix}: {error}")))?;
@@ -899,6 +946,72 @@ mod tests {
         assert_eq!(config.server.host, "127.0.0.1");
         assert_eq!(config.log_level, "info");
         assert_eq!(config.databases.len(), 1);
+    }
+
+    #[test]
+    fn applies_built_in_dos_defaults() {
+        let config = AppConfig::from_toml(MINIMAL).unwrap();
+        let db = &config.databases[0].db;
+        // The safe defaults from the security review: a row cap and a driver
+        // call timeout exist without any configuration.
+        assert_eq!(db.max_rows, Some(DEFAULT_MAX_ROWS));
+        assert_eq!(db.statement_timeout_ms, Some(DEFAULT_STATEMENT_TIMEOUT_MS));
+        // The query-token switch defaults to off.
+        assert!(!config.auth.allow_query_token);
+    }
+
+    #[test]
+    fn zero_lifts_the_dos_defaults() {
+        let config = AppConfig::from_toml(
+            r#"
+[db.main]
+uri = "oracle://api:secret@dbhost:1521/orclpdb"
+max-rows = 0
+statement-timeout = 0
+"#,
+        )
+        .unwrap();
+        let db = &config.databases[0].db;
+        assert_eq!(db.max_rows, None);
+        assert_eq!(db.statement_timeout_ms, None);
+    }
+
+    #[test]
+    fn reads_the_query_token_switch() {
+        let config = AppConfig::from_toml(
+            r#"
+[jwt]
+secret = "0123456789abcdef0123456789abcdef"
+allow-query-token = true
+
+[db.main]
+uri = "oracle://api:secret@dbhost:1521/orclpdb"
+"#,
+        )
+        .unwrap();
+        assert!(config.auth.allow_query_token);
+        let auth = crate::auth::JwtAuthenticator::from_config(&config.auth);
+        assert!(auth.allows_query_token());
+    }
+
+    #[test]
+    fn env_overrides_the_query_token_switch_and_dos_defaults() {
+        let mut table = toml::from_str::<toml::Table>(MINIMAL).unwrap();
+        let overrides: Vec<(String, String)> = vec![
+            (
+                "PGRST_JWT_ALLOW_QUERY_TOKEN".to_string(),
+                "true".to_string(),
+            ),
+            ("PGRST_DB_MAX_ROWS".to_string(), "0".to_string()),
+            ("PGRST_DB_STATEMENT_TIMEOUT".to_string(), "0".to_string()),
+        ];
+        apply_env_from(overrides.iter().cloned(), &mut table);
+        let mut config = AppConfig::build(table).unwrap();
+        apply_db_env_from(overrides.iter().cloned(), &mut config).unwrap();
+        assert!(config.auth.allow_query_token);
+        // `0` explicitly lifts the built-in caps.
+        assert_eq!(config.databases[0].db.max_rows, None);
+        assert_eq!(config.databases[0].db.statement_timeout_ms, None);
     }
 
     #[test]

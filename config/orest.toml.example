@@ -28,8 +28,13 @@ pool-min = 1
 # 池空闲多久（秒）后替换整代连接；0 表示不回收
 # pool-max-idletime = 30
 
-# 单次读取的最大行数（不设置表示不限制）
+# 单次读取的最大行数。默认 1000（防止无 WHERE 的全表查询吃满内存/连接池）；
+# 显式写 0 表示不限制
 # max-rows = 1000
+
+# 驱动调用超时（毫秒）。默认 30000（一条失控的查询不会永久占住池连接）；
+# 显式写 0 表示不超时。REGEXP_LIKE 的用户正则也靠它兜底
+# statement-timeout = 30000
 
 # 禁用的 HTTP 方法（库级）。被禁的方法在任何处理之前直接返回 405（PGRST117），
 # 也不会再出现在该库的 OpenAPI 文档里。可选值 get/head/post/patch/put/delete，
@@ -55,10 +60,17 @@ identifier-case = "preserve"
 
 # ─── JWT（进程级）───
 [jwt]
-# HS256 密钥；留空则只能匿名访问（有 token 时返回 PGRST300）
+# HS256 密钥；留空则只能匿名访问（有 token 时返回 PGRST300）。
+# 请使用至少 32 个随机字节（如 openssl rand -base64 32 的输出）——程序不校验
+# 强度，短 secret 可被暴力穷举
 secret = "REPLACE_WITH_A_LONG_RANDOM_SECRET"
 # aud = "orest"
 # role-claim-key = "role"
+# 是否接受 URL 查询参数 ?access_token=（PostgREST 兼容）。默认 false：
+# URL 里的 token 会留在浏览器历史、代理日志和 Referer 头里，认证请用
+# Authorization: Bearer 请求头。关闭时携带 ?access_token= 的请求直接 401
+#（PGRST304），而不是被静默忽略
+# allow-query-token = false
 
 # ─── HTTP 服务（进程级）───
 [server]
@@ -85,8 +97,8 @@ port = 3000
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 环境变量（PGRST_* / OREST_*）：
-# * 进程级组：PGRST_JWT_SECRET、PGRST_SERVER_PORT、PGRST_QUERIES_PATH、
-#   PGRST_LOG_LEVEL……（覆盖对应 [jwt]/[server]/[queries] 键）
+# * 进程级组：PGRST_JWT_SECRET、PGRST_JWT_ALLOW_QUERY_TOKEN、PGRST_SERVER_PORT、
+#   PGRST_QUERIES_PATH、PGRST_LOG_LEVEL……（覆盖对应 [jwt]/[server]/[queries] 键）
 # * 数据库：PGRST_DB_URI、PGRST_DB_POOL、PGRST_DB_SCHEMAS……覆盖**第一个声明
 #   的库**；配置文件完全没写 [db.<名称>] 段时，这些变量会凭空创建一个叫
 #   main 的库（纯环境变量部署，容器场景常见）。

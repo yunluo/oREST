@@ -873,7 +873,10 @@ fn cast_type(cast: &str) -> Result<String, ApiError> {
         "bytea" => "BLOB".to_string(),
         other => ident::sanitize_type_name(other).ok_or_else(|| {
             ApiError::query_param(
-                format!("failed to parse cast ({cast})"),
+                format!(
+                    "failed to parse cast ({})",
+                    crate::query::parser::echo(cast)
+                ),
                 "the cast type contains unsupported characters",
             )
         })?,

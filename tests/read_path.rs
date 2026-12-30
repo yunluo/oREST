@@ -178,11 +178,22 @@ fn state_configured(
     database: FakeDatabase,
     configure: impl FnOnce(&mut DbConfig),
 ) -> Arc<AppState> {
+    state_configured_full(loaded, database, configure, |_| {})
+}
+
+/// The same state with the database and the auth group configurable, which
+/// the query-token tests need.
+fn state_configured_full(
+    loaded: bool,
+    database: FakeDatabase,
+    configure_db: impl FnOnce(&mut DbConfig),
+    configure_auth: impl FnOnce(&mut AuthConfig),
+) -> Arc<AppState> {
     let mut db_config = DbConfig {
         schemas: vec!["API".to_string()],
         ..Default::default()
     };
-    configure(&mut db_config);
+    configure_db(&mut db_config);
     let mut schema = SchemaCache::new(db_config.schemas.clone(), IdentifierCase::Preserve);
     let mut todos = todos();
     todos.columns.push(Column {
@@ -217,9 +228,13 @@ fn state_configured(
     });
     AppState::new(ProcessParts {
         server: ServerConfig::default(),
-        auth: AuthConfig {
-            jwt_secret: Some("secret".to_string()),
-            ..Default::default()
+        auth: {
+            let mut auth = AuthConfig {
+                jwt_secret: Some("secret".to_string()),
+                ..Default::default()
+            };
+            configure_auth(&mut auth);
+            auth
         },
         queries: QueriesConfig::default(),
         config_path: None,
@@ -620,7 +635,7 @@ async fn the_root_document_is_not_public_when_anonymous_access_is_disabled() {
 }
 
 #[tokio::test]
-async fn the_root_document_accepts_a_token_from_the_query_string() {
+async fn a_query_token_is_rejected_while_allow_query_token_is_off() {
     let database = FakeDatabase {
         recorder: Recorder::default(),
         rows: Vec::new(),
@@ -629,6 +644,39 @@ async fn the_root_document_accepts_a_token_from_the_query_string() {
     let state = state_configured(true, database, |db| {
         db.anon_role = None;
     });
+    let token = jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &serde_json::json!({ "role": "admin" }),
+        &jsonwebtoken::EncodingKey::from_secret(b"secret").unwrap(),
+    )
+    .unwrap();
+    let request = Request::builder()
+        .uri(format!("/main?access_token={token}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = router(state).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    // Rejected outright, not silently ignored into PGRST302.
+    assert!(body.contains("PGRST304"), "{body}");
+}
+
+#[tokio::test]
+async fn the_root_document_accepts_a_token_from_the_query_string_when_enabled() {
+    let database = FakeDatabase {
+        recorder: Recorder::default(),
+        rows: Vec::new(),
+        total: None,
+    };
+    let state = state_configured_full(
+        true,
+        database,
+        |db| {
+            db.anon_role = None;
+        },
+        |auth| auth.allow_query_token = true,
+    );
     let token = jsonwebtoken::encode(
         &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
         &serde_json::json!({ "role": "admin" }),

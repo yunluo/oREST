@@ -515,7 +515,23 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/{db}", get(db_root).head(db_root))
         .route("/{db}/{*rest}", any(prefixed))
         .fallback(not_found)
-        .layer(tower_http::trace::TraceLayer::new_for_http())
+        // The default span records the full URI, query string included. oREST
+        // can accept `?access_token=` when `allow-query-token` is on, and that
+        // token is a bearer credential: at `log-level=debug` it would otherwise
+        // land in the access log, which is enough to impersonate its owner.
+        // Build the span with a redacted URI instead.
+        .layer(
+            tower_http::trace::TraceLayer::new_for_http().make_span_with(
+                |request: &axum::http::Request<_>| {
+                    tracing::debug_span!(
+                        "request",
+                        method = %request.method(),
+                        uri = %sanitized_uri(request.uri()),
+                        version = ?request.version(),
+                    )
+                },
+            ),
+        )
         .layer(cors(&origins))
         .with_state(state)
 }
@@ -649,6 +665,29 @@ fn cors(allowed_origins: &[String]) -> tower_http::cors::CorsLayer {
         .allow_headers(Any)
 }
 
+/// Renders a URI for logging with every `access_token` value replaced by
+/// `***`. The path and the rest of the query string are kept for debugging,
+/// but the credential itself never reaches the log. The match is
+/// case-insensitive and therefore wider than the exact-match parameter lookup
+/// in the handlers: over-redacting a never-honored spelling is harmless,
+/// under-redacting one would leak the credential.
+fn sanitized_uri(uri: &axum::http::Uri) -> String {
+    let path = uri.path();
+    let Some(query) = uri.query() else {
+        return path.to_string();
+    };
+    let redacted: Vec<String> = query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((key, _)) if key.eq_ignore_ascii_case("access_token") => {
+                format!("{key}=***")
+            }
+            _ => pair.to_string(),
+        })
+        .collect();
+    format!("{path}?{}", redacted.join("&"))
+}
+
 /// `GET /{db}`: the database's OpenAPI document.
 ///
 /// The document is generated from the schema cache, which is already filtered
@@ -680,10 +719,7 @@ async fn root_on(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let pairs = parse_query(raw_query.as_deref());
-    let access_token = pairs
-        .iter()
-        .find(|(key, _)| key == "access_token")
-        .and_then(|(_, value)| value.clone());
+    let access_token = query_access_token(&generation, &pairs)?;
     authenticate(generation, &headers, access_token.as_deref())?;
 
     if matches!(generation.server.openapi_mode, OpenApiMode::Disabled) {
@@ -715,10 +751,7 @@ async fn table_read_on(
     method: Method,
 ) -> Result<Response, ApiError> {
     let pairs = parse_query(raw_query.as_deref());
-    let access_token = pairs
-        .iter()
-        .find(|(key, _)| key == "access_token")
-        .and_then(|(_, value)| value.clone());
+    let access_token = query_access_token(&generation, &pairs)?;
     let params = QueryParams::parse(
         &pairs
             .iter()
@@ -799,10 +832,7 @@ async fn rpc_on(
     let media = media_type::negotiate(accept.as_deref(), &producible_media_types())?;
 
     let pairs = parse_query(raw_query.as_deref());
-    let access_token = pairs
-        .iter()
-        .find(|(key, _)| key == "access_token")
-        .and_then(|(_, value)| value.clone());
+    let access_token = query_access_token(&generation, &pairs)?;
     let auth = authenticate(&generation, &headers, access_token.as_deref())?;
     let profile = schema_profile(&generation, &headers)?;
     let arguments = rpc_arguments(&pairs, &body)?;
@@ -974,10 +1004,7 @@ async fn mutation_on(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let pairs = parse_query(raw_query.as_deref());
-    let access_token = pairs
-        .iter()
-        .find(|(key, _)| key == "access_token")
-        .and_then(|(_, value)| value.clone());
+    let access_token = query_access_token(&generation, &pairs)?;
     let params = QueryParams::parse(
         &pairs
             .iter()
@@ -1341,10 +1368,7 @@ async fn query_script_on(
         )));
     }
     let pairs = parse_query(raw_query.as_deref());
-    let access_token = pairs
-        .iter()
-        .find(|(key, _)| key == "access_token")
-        .and_then(|(_, value)| value.clone());
+    let access_token = query_access_token(&generation, &pairs)?;
     let auth = authenticate(&generation, &headers, access_token.as_deref())?;
     let profile = schema_profile(&generation, &headers)?;
     let script = generation.queries.resolve(&location, &name)?;
@@ -1556,6 +1580,22 @@ fn authenticate(
         .authenticate(token.as_deref(), generation.db_config.anon_role.as_deref())
 }
 
+/// Extracts the `access_token` query parameter and validates it against the
+/// `allow-query-token` switch (see [`JwtAuthenticator::query_access_token`]).
+fn query_access_token(
+    generation: &Generation,
+    pairs: &[(String, Option<String>)],
+) -> Result<Option<String>, ApiError> {
+    let found = pairs
+        .iter()
+        .find(|(key, _)| key == "access_token")
+        .and_then(|(_, value)| value.as_deref());
+    generation
+        .auth
+        .query_access_token(found)
+        .map(|token| token.map(str::to_string))
+}
+
 fn header_value(
     headers: &HeaderMap,
     name: impl axum::http::header::AsHeaderName,
@@ -1615,5 +1655,31 @@ mod tests {
     fn decodes_percent_encoding_and_plus() {
         let pairs = parse_query(Some("name=like.a%20b+c"));
         assert_eq!(pairs[0].1.as_deref(), Some("like.a b c"));
+    }
+
+    #[test]
+    fn access_token_is_redacted_from_logged_uris() {
+        let uri: axum::http::Uri = "/main/todos?select=id&access_token=eyJhbGciOi.secret&id=eq.1"
+            .parse()
+            .unwrap();
+        let logged = sanitized_uri(&uri);
+        assert!(!logged.contains("eyJhbGciOi.secret"), "{logged}");
+        assert!(logged.contains("access_token=***"), "{logged}");
+        // The rest of the query string stays useful for debugging.
+        assert!(logged.contains("select=id"), "{logged}");
+        assert!(logged.contains("id=eq.1"), "{logged}");
+    }
+
+    #[test]
+    fn sanitized_uri_keeps_paths_and_tokenless_queries() {
+        let uri: axum::http::Uri = "/main/todos".parse().unwrap();
+        assert_eq!(sanitized_uri(&uri), "/main/todos");
+
+        let uri: axum::http::Uri = "/main/todos?select=id,name".parse().unwrap();
+        assert_eq!(sanitized_uri(&uri), "/main/todos?select=id,name");
+
+        // The key match is case-insensitive, and a token may sit mid-query.
+        let uri: axum::http::Uri = "/m/t?ACCESS_TOKEN=abc&x=1".parse().unwrap();
+        assert_eq!(sanitized_uri(&uri), "/m/t?ACCESS_TOKEN=***&x=1");
     }
 }
